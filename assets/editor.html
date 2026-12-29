@@ -1,0 +1,1191 @@
+<!DOCTYPE html>
+<html lang="ko">
+<head>
+<meta charset="UTF-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1.0" />
+<title>CakeCursor Animation Studio</title>
+<style>
+  :root {
+    --bg: #111318;
+    --panel: #181b22;
+    --panel2: #1f242e;
+    --border: #2c3342;
+    --text: #e6ebf5;
+    --muted: #8b95aa;
+    --accent: #f2a93b;
+    --accent2: #58a6ff;
+    --ok: #3fb950;
+    --danger: #f85149;
+  }
+  * { box-sizing: border-box; user-select: none; }
+  html, body {
+    margin: 0; padding: 0; height: 100%; overflow: hidden;
+    background: var(--bg); color: var(--text);
+    font-family: "Segoe UI", "Malgun Gothic", sans-serif; font-size: 12.5px;
+  }
+  #app {
+    display: grid;
+    grid-template-rows: 46px 1fr 158px;
+    grid-template-columns: 325px 1fr 310px;
+    height: 100vh; width: 100vw;
+  }
+  #topbar {
+    grid-column: 1 / 4;
+    display: flex; align-items: center; gap: 8px; padding: 0 12px;
+    background: var(--panel); border-bottom: 1px solid var(--border);
+  }
+  .brand { font-weight: 700; font-size: 14px; color: var(--accent); display: flex; align-items: center; gap: 6px; }
+  .pill {
+    display: inline-flex; align-items: center; gap: 6px; padding: 3px 9px;
+    border-radius: 999px; background: var(--panel2); border: 1px solid var(--border);
+    font-size: 11.5px; color: var(--muted);
+  }
+  .dot { width: 8px; height: 8px; border-radius: 50%; background: var(--muted); }
+  .dot.live { background: var(--ok); box-shadow: 0 0 8px var(--ok); }
+  .spacer { flex: 1; }
+  select, button, input[type="number"] {
+    background: var(--panel2); color: var(--text); border: 1px solid var(--border);
+    border-radius: 6px; padding: 4px 8px; font-size: 12px; font-family: inherit;
+  }
+  button { cursor: pointer; transition: background 0.12s, border-color 0.12s; }
+  button:hover { background: #293040; border-color: #44506a; }
+  button.primary { background: #c97f17; border-color: #e39b32; color: #fff; font-weight: 600; }
+  button.primary:hover { background: #dc8e1f; }
+  button.livebtn { background: #1f5e36; border-color: #2f874f; color: #fff; font-weight: 600; }
+  button.livebtn:hover { background: #277644; }
+  button.danger { background: #4a2024; border-color: #7c3038; color: #ffb3b3; }
+  button.danger:hover { background: #64272d; }
+  label.chk { display: inline-flex; align-items: center; gap: 5px; cursor: pointer; color: var(--muted); font-size: 12px; }
+  #left {
+    grid-row: 2 / 3; grid-column: 1 / 2;
+    background: var(--panel); border-right: 1px solid var(--border);
+    display: flex; flex-direction: column; overflow: hidden;
+  }
+  .sec-hdr {
+    padding: 8px 12px; font-weight: 600; font-size: 12px; color: #cdd6e8;
+    background: var(--panel2); border-bottom: 1px solid var(--border);
+    display: flex; align-items: center; justify-content: space-between;
+  }
+  #tree-wrap {
+    flex: 1 1 58%; overflow: auto; padding: 8px; background: #13161d;
+    border-bottom: 1px solid var(--border);
+  }
+  #rules-wrap { flex: 1 1 42%; overflow-y: auto; padding: 10px 12px; }
+  #center {
+    grid-row: 2 / 3; grid-column: 2 / 3;
+    position: relative; overflow: hidden;
+    background: radial-gradient(circle at 50% 45%, #1d222e 0%, #11141b 75%);
+    display: flex; flex-direction: column;
+  }
+  #viewbar {
+    display: flex; align-items: center; gap: 6px; padding: 6px 10px;
+    background: rgba(24,27,34,0.88); border-bottom: 1px solid var(--border);
+    z-index: 2;
+  }
+  #canvas-host {
+    flex: 1; position: relative; display: flex; align-items: center; justify-content: center;
+    overflow: hidden; padding: 24px; cursor: grab;
+  }
+  #canvas-host.orbiting { cursor: grabbing; }
+  #stage {
+    cursor: default; border-radius: 10px; max-width: 100%; max-height: 100%;
+    background-image:
+      linear-gradient(45deg, rgba(255,255,255,0.03) 25%, transparent 25%),
+      linear-gradient(-45deg, rgba(255,255,255,0.03) 25%, transparent 25%),
+      linear-gradient(45deg, transparent 75%, rgba(255,255,255,0.03) 75%),
+      linear-gradient(-45deg, transparent 75%, rgba(255,255,255,0.03) 75%);
+    background-size: 24px 24px;
+    background-position: 0 0, 0 12px, 12px -12px, -12px 0;
+    border: 1px solid var(--border);
+    box-shadow: 0 10px 30px rgba(0,0,0,0.35);
+  }
+  #stage.dragging { cursor: grabbing; }
+  .loop-badge {
+    display: none; align-items: center; gap: 4px; padding: 2px 8px;
+    border-radius: 999px; background: #262214; border: 1px solid #6b521f;
+    color: #ffd68a; font-size: 11px;
+  }
+  .loop-badge.show { display: inline-flex; }
+  .prop-pill {
+    display: none; align-items: center; gap: 5px; padding: 2px 8px;
+    border-radius: 999px; background: #172720; border: 1px solid #2f7d4d;
+    color: #9ff0b8; font-size: 11px;
+  }
+  .prop-pill.show { display: inline-flex; }
+  .prop-pill.out { background: #2a1d1d; border-color: #7c3838; color: #ffb3b3; }
+  .kf-hit-tag {
+    position: absolute; top: 3px; transform: translateX(-50%);
+    font-size: 9.5px; font-weight: 700; color: #ff7b72; pointer-events: none;
+  }
+  .hint-overlay {
+    position: absolute; bottom: 8px; left: 12px; right: 12px;
+    display: flex; justify-content: space-between; pointer-events: none;
+    color: var(--muted); font-size: 11px;
+  }
+  #right {
+    grid-row: 2 / 3; grid-column: 3 / 4;
+    background: var(--panel); border-left: 1px solid var(--border);
+    display: flex; flex-direction: column; overflow: hidden;
+  }
+  #insp-body { flex: 1; overflow-y: auto; padding: 10px 12px; }
+  .group { margin-bottom: 12px; padding-bottom: 8px; border-bottom: 1px solid #242a36; }
+  .group-title { font-size: 11.5px; font-weight: 700; color: var(--accent2); margin-bottom: 6px; text-transform: uppercase; letter-spacing: 0.4px; }
+  .row { display: grid; grid-template-columns: 116px 1fr 48px; align-items: center; gap: 6px; margin-bottom: 5px; }
+  .row label { color: #b9c3d8; font-size: 11.5px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .row input[type="range"] { width: 100%; accent-color: var(--accent); cursor: pointer; }
+  .row .val { text-align: right; font-variant-numeric: tabular-nums; color: #dbe3f2; font-size: 11px; }
+  #timeline {
+    grid-row: 3 / 4; grid-column: 1 / 4;
+    background: var(--panel); border-top: 1px solid var(--border);
+    display: flex; flex-direction: column;
+  }
+  #tl-bar {
+    display: flex; align-items: center; gap: 8px; padding: 7px 14px;
+    background: var(--panel2); border-bottom: 1px solid var(--border);
+  }
+  #tl-track-wrap {
+    flex: 1; position: relative; padding: 32px 26px; display: flex; flex-direction: column; justify-content: center;
+  }
+  #tl-ruler {
+    position: relative; height: 38px; background: #12151c; border: 1px solid var(--border);
+    border-radius: 6px; cursor: pointer;
+  }
+  #tl-playhead {
+    position: absolute; top: 0; bottom: 0; width: 2px; background: var(--accent2);
+    pointer-events: none; z-index: 4;
+  }
+  #tl-hover-line {
+    position: absolute; top: 0; bottom: 0; width: 1px;
+    border-left: 1px dashed rgba(130, 175, 255, 0.7);
+    pointer-events: none; z-index: 3; display: none;
+  }
+  #tl-hover-ratio, #tl-hover-sec {
+    position: absolute; pointer-events: none; white-space: nowrap;
+    font-size: 9.5px; line-height: 1; padding: 2px 5px; border-radius: 4px;
+    font-variant-numeric: tabular-nums; font-weight: 700;
+    z-index: 19; display: none; box-shadow: 0 3px 10px rgba(0,0,0,0.45);
+  }
+  #tl-hover-ratio {
+    top: -15px; transform: translate(-50%, -11px) scale(1.12);
+    background: #1d2434; border: 1px solid #6379a6; color: #eef3ff;
+  }
+  #tl-hover-sec {
+    bottom: -15px; transform: translate(-50%, 11px) scale(1.12);
+    background: #172338; border: 1px solid #58a6ff; color: #cde5ff;
+  }
+  .kf-dot {
+    position: absolute; top: 50%; width: 13px; height: 13px;
+    transform: translate(-50%, -50%) rotate(45deg);
+    background: #8a97b2; border: 2px solid #12151c; cursor: ew-resize; z-index: 5;
+  }
+  .kf-dot.hit { background: #f85149; }
+  .kf-dot.selected { background: var(--accent); border-color: #fff; width: 15px; height: 15px; z-index: 6; }
+  .kf-ratio {
+    position: absolute; top: -15px; transform: translate(-50%, 0);
+    font-size: 9.5px; line-height: 1; padding: 2px 4px; border-radius: 4px;
+    font-variant-numeric: tabular-nums; color: #9aa8c4;
+    border: 1px solid transparent; pointer-events: none; white-space: nowrap; z-index: 6;
+    transition: transform 0.14s, color 0.14s, background-color 0.14s;
+  }
+  .kf-ratio.selected { color: var(--accent); font-weight: 700; z-index: 8; }
+  .kf-ratio.hovered {
+    transform: translate(-50%, -11px) scale(1.12);
+    background: #1b2232; border-color: #6379a6; color: #fff; font-weight: 700; z-index: 20;
+  }
+  .kf-sec {
+    position: absolute; bottom: -15px; transform: translate(-50%, 0);
+    font-size: 9.5px; line-height: 1; padding: 2px 4px; border-radius: 4px;
+    font-variant-numeric: tabular-nums; color: #6d95d1;
+    border: 1px solid transparent; pointer-events: none; white-space: nowrap; z-index: 6;
+    transition: transform 0.14s, color 0.14s, background-color 0.14s;
+  }
+  .kf-sec.selected { color: var(--accent2); font-weight: 700; z-index: 8; }
+  .kf-sec.hovered {
+    transform: translate(-50%, 11px) scale(1.12);
+    background: #162236; border-color: #58a6ff; color: #dbeeff; font-weight: 700; z-index: 20;
+  }
+  .node-box { cursor: pointer; }
+  .node-box:hover rect { stroke: #79b8ff; }
+  .node-box.active rect { stroke: var(--accent); stroke-width: 2.2; fill: #2b2416; }
+  .toast {
+    position: fixed; bottom: 170px; right: 20px; padding: 8px 14px;
+    background: #1f3326; border: 1px solid #3fb950; color: #d8ffe1;
+    border-radius: 8px; font-size: 12px; opacity: 0; transition: opacity 0.2s; pointer-events: none; z-index: 50;
+  }
+  .toast.show { opacity: 1; }
+</style>
+</head>
+<body>
+<div id="app">
+  <div id="topbar">
+    <div class="brand">🍡 CakeCursor Studio</div>
+    <div class="pill" id="live-pill"><span class="dot" id="live-dot"></span><span id="live-text">연결 확인 중...</span></div>
+    <select id="sel-char" title="캐릭터"></select>
+    <label class="chk"><input type="checkbox" id="chk-wings" /> 날개 (Wings)</label>
+    <select id="sel-acc" title="액세서리"></select>
+    <select id="sel-outline" title="외곽선"></select>
+    <div class="spacer"></div>
+    <label class="chk"><input type="checkbox" id="chk-auto" checked /> 실시간 자동 반영</label>
+    <button class="primary" id="btn-save">저장 & 즉시 반영 (Ctrl+S)</button>
+    <button class="livebtn" id="btn-live-play">실제 커서에서 재생</button>
+    <button id="btn-reset-clip">현재 클립 초기화</button>
+    <button class="danger" id="btn-reset-all">전체 초기화</button>
+  </div>
+
+  <div id="left">
+    <div class="sec-hdr">
+      <span>2족 보행 애니메이션 분기 트리</span>
+      <span id="cur-clip-badge" style="color:var(--accent);font-size:11px;"></span>
+    </div>
+    <div id="tree-wrap">
+      <svg id="branch-svg" width="300" height="810" viewBox="0 0 300 810"></svg>
+    </div>
+    <div class="sec-hdr"><span>분기 조건 · 확률 (실시간 반영)</span></div>
+    <div id="rules-wrap"></div>
+  </div>
+
+  <div id="center">
+    <div id="viewbar">
+      <span class="pill" id="yaw-pill">🔄 턴테이블: -45°</span>
+      <label class="chk" style="margin-left:4px;"><input type="checkbox" id="chk-bones" checked /> 본 핸들</label>
+      <label class="chk" style="margin-left:4px;"><input type="checkbox" id="chk-toy-prop" /> 장난감 프롭</label>
+      <select id="sel-toy-kind" style="display:none;padding:2px 6px;font-size:11.5px;"></select>
+      <span class="prop-pill" id="prop-dist-pill"></span>
+      <div class="spacer"></div>
+      <button id="btn-undo">↶ Undo</button>
+      <button id="btn-redo">↷ Redo</button>
+    </div>
+    <div id="canvas-host">
+      <canvas id="stage" width="520" height="430"></canvas>
+      <div class="hint-overlay">
+        <span>본/장난감 드래그: 포즈 편집 (Shift: 깊이) · 바깥 드래그: 턴테이블 회전 (더블클릭: 초기화)</span>
+        <span id="sel-bone-info">선택된 본: arm_l</span>
+      </div>
+    </div>
+  </div>
+
+  <div id="right">
+    <div class="sec-hdr">
+      <span>포즈 · 날개 · 표정 인스펙터</span>
+      <span id="kf-badge" style="color:var(--accent2);font-size:11px;">KF #1</span>
+    </div>
+    <div id="insp-body"></div>
+  </div>
+
+  <div id="timeline">
+    <div id="tl-bar">
+      <button id="btn-play" class="primary" style="min-width:74px;">▶ 재생</button>
+      <label class="chk"><input type="checkbox" id="chk-loop" checked /> 루프</label>
+      <label class="chk">길이(초): <input type="number" id="inp-dur" step="0.1" min="0.2" max="20" style="width:62px;" /></label>
+      <label class="chk">배속:
+        <select id="sel-speed">
+          <option value="0.25">0.25x</option>
+          <option value="0.5">0.5x</option>
+          <option value="1" selected>1.0x</option>
+          <option value="1.5">1.5x</option>
+        </select>
+      </label>
+      <span id="tl-time" style="color:var(--accent2);font-variant-numeric:tabular-nums;min-width:96px;">t = 0.00</span>
+      <span id="idle-loop-badge" class="loop-badge">🔗 Idle 루프 고정 (KF #1 = 마지막 KF)</span>
+      <div class="spacer"></div>
+      <button id="btn-kf-add">+ 키프레임 추가</button>
+      <button id="btn-kf-copy">복사</button>
+      <button id="btn-kf-paste">붙여넣기</button>
+      <button id="btn-kf-hit">Hit 토글</button>
+      <button id="btn-kf-del" class="danger">삭제</button>
+    </div>
+    <div id="tl-track-wrap">
+      <div id="tl-ruler">
+        <div id="tl-playhead" style="left:0%;"></div>
+        <div id="tl-hover-line"></div>
+        <div id="tl-hover-ratio"></div>
+        <div id="tl-hover-sec"></div>
+      </div>
+    </div>
+  </div>
+</div>
+<div class="toast" id="toast">저장 및 실시간 반영 완료</div>
+
+<script>
+const DEG = Math.PI / 180;
+const RAD2DEG = 180 / Math.PI;
+
+const IDLE_LOOP_CLIPS = new Set([
+  'idle', 'idleSitTilt', 'idleSitNod', 'idleHugKnees', 'lieSide', 'idleProneKick'
+]);
+
+const BONE_COLORS = {
+  pelvis: '#58a6ff',
+  chest: '#3fb950',
+  head: '#f2a93b',
+  ear_l: '#79c0ff',
+  ear_r: '#56d364',
+  arm_l: '#ff7b72',
+  arm_r: '#ffa657',
+  leg_l: '#d2a8ff',
+  leg_r: '#a5d6ff',
+  tail_tip: '#f778ba',
+};
+
+const state = {
+  pack: null,
+  clipsMeta: [],
+  clipName: 'idleSitTilt',
+  clipData: null,
+  selectedKf: 0,
+  hoveredKf: -1,
+  draggingKf: -1,
+  copiedKf: null,
+  selectedBone: 'arm_l',
+  t: 0.0,
+  playing: false,
+  speed: 1.0,
+  viewYaw: -Math.PI / 4,
+  showBones: true,
+  character: 'gaetteok',
+  wings: false,
+  accessory: 'none',
+  outline: 'white',
+  toyProp: { enabled: false, kind: 'yarn', x: 4.5, z: 46.0, screen: null },
+  previewMotion: false,
+  bones: [],
+  img: null,
+  renderBusy: false,
+  renderQueued: false,
+  undoStack: [],
+  redoStack: [],
+  autoSaveTimer: null,
+};
+
+function deepClone(x) { return JSON.parse(JSON.stringify(x)); }
+function isIdleLoopClip() { return !!(state.clipData && IDLE_LOOP_CLIPS.has(state.clipData.clip)); }
+function syncIdleLoopEnds(editedIdx) {
+  if (!isIdleLoopClip()) return;
+  const kfs = state.clipData.keyframes;
+  if (!kfs || kfs.length < 2) return;
+  const last = kfs.length - 1;
+  if (editedIdx === last) kfs[0].pose = deepClone(kfs[last].pose);
+  else kfs[last].pose = deepClone(kfs[0].pose);
+}
+function updateYawPill() {
+  const deg = Math.round((((state.viewYaw * RAD2DEG) % 360) + 540) % 360 - 180);
+  document.getElementById('yaw-pill').textContent = `🔄 턴테이블: ${deg}°`;
+}
+function activeHitTime() {
+  const kfs = state.clipData?.keyframes || [];
+  const hitKf = kfs.find(k => k.hit);
+  return hitKf ? hitKf.t : 0.44;
+}
+function computeToyReaction() {
+  if (!state.toyProp.enabled || !state.previewMotion) return { nudge: 0, hop: 0 };
+  const hitT = activeHitTime();
+  if (state.t <= hitT) return { nudge: 0, hop: 0 };
+  const u = Math.max(0, Math.min(1, (state.t - hitT) / Math.max(0.08, 1 - hitT)));
+  return {
+    nudge: 34.0 * (1.0 - Math.exp(-3.4 * u)),
+    hop: u < 0.28 ? 7.0 * Math.sin((u / 0.28) * Math.PI) : 0.0,
+  };
+}
+function updateToyPropUI() {
+  const on = state.toyProp.enabled;
+  document.getElementById('chk-toy-prop').checked = on;
+  document.getElementById('sel-toy-kind').style.display = on ? 'inline-block' : 'none';
+  const pill = document.getElementById('prop-dist-pill');
+  if (!on) { pill.classList.remove('show'); return; }
+  pill.classList.add('show');
+  const gap = state.toyProp.screen ? state.toyProp.screen.edge_gap_px : 0;
+  const inRange = gap <= 20.0;
+  pill.classList.toggle('out', !inRange);
+  pill.textContent = `거리 ${gap <= 0 ? '접촉' : Math.round(gap) + 'px'} (${inRange ? '20px 내 ✓' : '범위 밖'}) · ⚡Hit t=${activeHitTime().toFixed(2)}`;
+}
+function showToast(msg) {
+  const el = document.getElementById('toast');
+  el.textContent = msg;
+  el.classList.add('show');
+  clearTimeout(el._t);
+  el._t = setTimeout(() => el.classList.remove('show'), 1800);
+}
+async function apiGet(url) { return (await fetch(url)).json(); }
+async function apiPost(url, body) {
+  return (await fetch(url, {
+    method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body),
+  })).json();
+}
+function currentPose() { return state.clipData.keyframes[state.selectedKf].pose; }
+function pushUndo() {
+  if (!state.clipData) return;
+  state.undoStack.push(deepClone({ clipData: state.clipData, selectedKf: state.selectedKf }));
+  if (state.undoStack.length > 40) state.undoStack.shift();
+  state.redoStack = [];
+}
+function doUndo() {
+  if (!state.undoStack.length) return;
+  state.redoStack.push(deepClone({ clipData: state.clipData, selectedKf: state.selectedKf }));
+  const prev = state.undoStack.pop();
+  state.clipData = prev.clipData;
+  state.selectedKf = Math.min(prev.selectedKf, state.clipData.keyframes.length - 1);
+  state.t = state.clipData.keyframes[state.selectedKf].t;
+  onClipEdited(false);
+}
+function doRedo() {
+  if (!state.redoStack.length) return;
+  state.undoStack.push(deepClone({ clipData: state.clipData, selectedKf: state.selectedKf }));
+  const next = state.redoStack.pop();
+  state.clipData = next.clipData;
+  state.selectedKf = Math.min(next.selectedKf, state.clipData.keyframes.length - 1);
+  state.t = state.clipData.keyframes[state.selectedKf].t;
+  onClipEdited(false);
+}
+function scheduleAutoSave() {
+  if (!document.getElementById('chk-auto').checked) return;
+  clearTimeout(state.autoSaveTimer);
+  state.autoSaveTimer = setTimeout(() => saveLive(true), 280);
+}
+function upsertActiveClipIntoPack() {
+  if (!state.pack || !state.clipData) return;
+  syncIdleLoopEnds(state.selectedKf);
+  const idx = state.pack.clips.findIndex(c => c.clip === state.clipData.clip);
+  const copy = deepClone(state.clipData);
+  if (idx >= 0) state.pack.clips[idx] = copy; else state.pack.clips.push(copy);
+}
+async function saveLive(quiet = false) {
+  upsertActiveClipIntoPack();
+  const res = await apiPost('/api/save', state.pack);
+  if (res.ok) {
+    state.pack = res.pack;
+    updateLiveBadge(res.cakecursor_running);
+    drawBranchTree();
+    if (!quiet) showToast('custom_anim.json 저장 및 CakeCursor 실시간 반영 완료');
+  }
+}
+function updateLiveBadge(running) {
+  const dot = document.getElementById('live-dot');
+  const txt = document.getElementById('live-text');
+  if (running) { dot.classList.add('live'); txt.textContent = 'CakeCursor 실행 중 (실시간 반영)'; }
+  else { dot.classList.remove('live'); txt.textContent = 'CakeCursor 미실행 (파일 저장됨)'; }
+}
+
+function drawBranchTree() {
+  const svg = document.getElementById('branch-svg');
+  const rules = state.pack.branch_rules;
+  const customized = new Set(state.pack.clips.map(c => c.clip));
+  const restMinPct = Math.round((rules.rest_chance_min ?? 0.40) * 100);
+  const restMaxPct = Math.round((rules.rest_chance_max ?? 0.70) * 100);
+  const stPct = Math.round((rules.stretch_chance ?? 0.08) * 100);
+  const scPct = Math.round((rules.scratch_chance ?? 0.08) * 100);
+  const wigPct = Math.round((rules.shake_gently_wiggle_chance ?? 0.33) * 100);
+  const fltPct = Math.round((rules.shake_gently_flutter_chance ?? 0.33) * 100);
+  const spnPct = Math.max(0, 100 - wigPct - fltPct);
+  const restMin = (rules.rest_after / 60).toFixed(1).replace(/\.0$/, '');
+
+  const nodes = [
+    { id: 'idle', label: 'Idle (Default)', x: 14, y: 12, w: 126, h: 26 },
+    { id: 'walk', label: 'Walk', x: 158, y: 12, w: 126, h: 26 },
+    { id: 'run', label: 'Run (Dust)', x: 14, y: 46, w: 126, h: 26 },
+    { id: 'fly', label: 'Fly (Wings)', x: 158, y: 46, w: 126, h: 26 },
+
+    { id: 'idleSitTilt', label: 'Idle: Sit Tilt', x: 14, y: 108, w: 130, h: 26 },
+    { id: 'idleHugKnees', label: 'Idle: Hug Knees', x: 154, y: 108, w: 130, h: 26 },
+    { id: 'lieSide', label: 'Idle: LieSide', x: 14, y: 140, w: 130, h: 26 },
+    { id: 'idleProneKick', label: 'Idle: Prone Kick', x: 154, y: 140, w: 130, h: 26 },
+    { id: 'idleSitNod', label: 'Idle: Sit Nod (고개 끄덕 2회)', x: 14, y: 172, w: 270, h: 26 },
+    { id: 'idleStretch', label: `Stretch+Yawn (${stPct}%)`, x: 14, y: 204, w: 130, h: 26 },
+    { id: 'idleScratch', label: `Scratch Head (${scPct}%)`, x: 154, y: 204, w: 130, h: 26 },
+    { id: 'toyKick', label: 'ToyKick (Idle 20px)', x: 14, y: 236, w: 130, h: 26 },
+    { id: 'rimKick', label: 'RimKick (Fast Click)', x: 154, y: 236, w: 130, h: 26 },
+
+    { id: 'sleep', label: 'Rest: Sleep (LieSide)', x: 14, y: 310, w: 270, h: 26 },
+
+    { id: 'gentleSpin', label: `GentleSpin (${spnPct}%)`, x: 14, y: 384, w: 130, h: 26 },
+    { id: 'buttWiggle', label: `ButtWiggle (${wigPct}%)`, x: 154, y: 384, w: 130, h: 26 },
+    { id: 'bellyFlutter', label: `BellyFlutter (${fltPct}%)`, x: 14, y: 416, w: 270, h: 26 },
+
+    { id: 'spinFall', label: 'SpinFall (Dizzy + Fall + Doridori)', x: 14, y: 482, w: 270, h: 26 },
+
+    { id: 'punchLeft', label: 'Punch Left', x: 14, y: 550, w: 130, h: 26 },
+    { id: 'punchRight', label: 'Punch Right', x: 154, y: 550, w: 130, h: 26 },
+    { id: 'punchBoth', label: 'Punch Both (Mid Click)', x: 14, y: 582, w: 130, h: 26 },
+    { id: 'dragPush', label: 'Drag Push', x: 154, y: 582, w: 130, h: 26 },
+    { id: 'toyPush', label: 'Toy Push (2H)', x: 14, y: 614, w: 130, h: 26 },
+    { id: 'roll', label: 'Roll (Wheel/MidDrag)', x: 154, y: 614, w: 130, h: 26 },
+    { id: 'loading', label: 'Loading', x: 14, y: 646, w: 130, h: 26 },
+    { id: 'meow', label: 'Speak Reaction', x: 154, y: 646, w: 130, h: 26 },
+    { id: 'sit', label: 'Sit', x: 14, y: 678, w: 130, h: 26 },
+  ];
+
+  let html = `
+    <rect x="6" y="84" width="286" height="186" rx="8" fill="#181c26" stroke="#2a3242" stroke-dasharray="3 3"/>
+    <text x="14" y="100" fill="#8b95aa" font-size="10.2" font-weight="600">정지 ${rules.idle_sit_after.toFixed(1)}s → Idle 5종 (${restMin}분 순환 · ${stPct}%/${scPct}% 1회)</text>
+    <rect x="6" y="286" width="286" height="58" rx="8" fill="#171b24" stroke="#2a3242"/>
+    <text x="14" y="302" fill="#79b8ff" font-size="10.2" font-weight="600">${restMin}분 → ${restMinPct}~${restMaxPct}% Rest (옆으로 누워 잠들기)</text>
+    <rect x="6" y="360" width="286" height="90" rx="8" fill="#1a1a24" stroke="#36324a"/>
+    <text x="14" y="376" fill="#f778ba" font-size="10.5" font-weight="600">Shake Gently (3종 랜덤)</text>
+    <rect x="6" y="460" width="286" height="56" rx="8" fill="#1f191d" stroke="#472d34"/>
+    <text x="14" y="475" fill="#ff7b72" font-size="10.5" font-weight="600">Shake Hardly</text>
+    <rect x="6" y="528" width="286" height="186" rx="8" fill="#171b22" stroke="#283040"/>
+    <text x="14" y="543" fill="#8b95aa" font-size="10.5" font-weight="600">펀치 · 드래그 · 공굴리기 · 앞구르기</text>
+  `;
+  for (const n of nodes) {
+    const active = state.clipName === n.id;
+    const isCust = customized.has(n.id);
+    html += `
+      <g class="node-box ${active ? 'active' : ''}" data-clip="${n.id}">
+        <rect x="${n.x}" y="${n.y}" width="${n.w}" height="${n.h}" rx="6" fill="#212633" stroke="#343d52" stroke-width="1.2"/>
+        <text x="${n.x + 8}" y="${n.y + 17}" fill="${active ? '#ffd68a' : '#dbe3f2'}" font-size="10.8">${n.label}</text>
+        ${isCust ? `<circle cx="${n.x + n.w - 8}" cy="${n.y + 8}" r="3.4" fill="#f2a93b"/>` : ''}
+      </g>
+    `;
+  }
+  svg.innerHTML = html;
+  svg.querySelectorAll('.node-box').forEach(g => {
+    g.addEventListener('click', () => selectClip(g.dataset.clip));
+  });
+}
+
+function renderRulesPanel() {
+  const wrap = document.getElementById('rules-wrap');
+  const r = state.pack.branch_rules;
+  const rows = [
+    { key: 'idle_sit_after', label: 'Idle 진입 대기(초)', min: 0.5, max: 15, step: 0.1, val: r.idle_sit_after },
+    { key: 'idle_switch_min', label: 'Idle 전환 최소(초)', min: 4, max: 60, step: 1, val: r.idle_switch_min ?? 16 },
+    { key: 'idle_switch_max', label: 'Idle 전환 최대(초)', min: 6, max: 90, step: 1, val: r.idle_switch_max ?? 30 },
+    { key: 'rest_after', label: 'Rest 분기 시간(초)', min: 10, max: 900, step: 5, val: r.rest_after },
+    { key: 'rest_chance_min', label: 'Rest 낮 확률', min: 0, max: 0.9, step: 0.05, val: r.rest_chance_min ?? 0.40, pct: true },
+    { key: 'rest_chance_max', label: 'Rest 수면시간 확률', min: 0, max: 0.9, step: 0.05, val: r.rest_chance_max ?? 0.70, pct: true },
+    { key: 'stretch_chance', label: 'Stretching 확률', min: 0, max: 0.4, step: 0.01, val: r.stretch_chance ?? 0.08, pct: true },
+    { key: 'scratch_chance', label: 'Scratching 확률', min: 0, max: 0.4, step: 0.01, val: r.scratch_chance ?? 0.08, pct: true },
+    { key: 'shake_gently_wiggle_chance', label: 'ButtWiggle 확률', min: 0, max: 1, step: 0.05, val: r.shake_gently_wiggle_chance ?? 0.33, pct: true },
+    { key: 'shake_gently_flutter_chance', label: 'BellyFlutter 확률', min: 0, max: 1, step: 0.05, val: r.shake_gently_flutter_chance ?? 0.33, pct: true },
+  ];
+  let html = '';
+  for (const item of rows) {
+    const disp = item.pct ? `${Math.round(item.val * 100)}%` : Number(item.val).toFixed(item.step < 1 ? 1 : 0);
+    html += `<div class="row"><label>${item.label}</label><input type="range" data-rule="${item.key}" min="${item.min}" max="${item.max}" step="${item.step}" value="${item.val}"/><span class="val" data-rule-val="${item.key}">${disp}</span></div>`;
+  }
+  const idleNames = ['Sit Tilt', 'Hug Knees', 'LieSide', 'Prone Kick', 'Sit Nod'];
+  html += `<div class="group-title" style="margin-top:8px;">Idle 5종 랜덤 가중치</div>`;
+  idleNames.forEach((nm, idx) => {
+    const w = r.idle_weights[idx] ?? 1.0;
+    html += `<div class="row"><label>${nm}</label><input type="range" data-iw="${idx}" min="0" max="5" step="0.5" value="${w}"/><span class="val" data-iw-val="${idx}">${w.toFixed(1)}</span></div>`;
+  });
+  wrap.innerHTML = html;
+  wrap.querySelectorAll('input[data-rule]').forEach(inp => {
+    inp.addEventListener('input', () => {
+      const k = inp.dataset.rule;
+      const v = parseFloat(inp.value);
+      state.pack.branch_rules[k] = v;
+      wrap.querySelector(`[data-rule-val="${k}"]`).textContent = k.includes('chance') ? `${Math.round(v * 100)}%` : v.toFixed(parseFloat(inp.step) < 1 ? 1 : 0);
+      drawBranchTree();
+      scheduleAutoSave();
+    });
+  });
+  wrap.querySelectorAll('input[data-iw]').forEach(inp => {
+    inp.addEventListener('input', () => {
+      const i = parseInt(inp.dataset.iw, 10);
+      const v = parseFloat(inp.value);
+      state.pack.branch_rules.idle_weights[i] = v;
+      wrap.querySelector(`[data-iw-val="${i}"]`).textContent = v.toFixed(1);
+      scheduleAutoSave();
+    });
+  });
+}
+
+function renderInspector() {
+  if (!state.clipData) return;
+  const p = currentPose();
+  const body = document.getElementById('insp-body');
+  document.getElementById('kf-badge').textContent = `KF #${state.selectedKf + 1} (t=${state.clipData.keyframes[state.selectedKf].t.toFixed(2)})`;
+
+  const sections = [];
+  if (state.selectedBone === 'tail_tip') {
+    sections.push({
+      title: '선택된 본: tail_tip (꼬리)',
+      fields: [
+        { path: 'tail.lift', label: 'Lift (°)', min: -120, max: 120, step: 1, deg: true },
+        { path: 'tail.side', label: 'Side (°)', min: -150, max: 150, step: 1, deg: true },
+        { path: 'tail.curl_up', label: 'Curl Up (°)', min: -120, max: 120, step: 1, deg: true },
+        { path: 'tail.curl_side', label: 'Curl Side (°)', min: -160, max: 160, step: 1, deg: true },
+        { path: 'tail.wave', label: 'Wave 진폭', min: 0, max: 0.6, step: 0.02 },
+      ],
+    });
+  } else if (state.selectedBone === 'ear_l' || state.selectedBone === 'ear_r') {
+    const b = state.selectedBone;
+    sections.push({
+      title: `선택된 본: ${b === 'ear_l' ? '왼귀 (ear_l)' : '오른귀 (ear_r)'}`,
+      fields: [
+        { path: `${b}.pitch`, label: 'Pitch 뒤젖힘 (°)', min: -60, max: 90, step: 1, deg: true },
+        { path: `${b}.splay`, label: 'Splay 펼침 (°)', min: -45, max: 90, step: 1, deg: true },
+      ],
+    });
+  } else if (state.selectedBone && p[state.selectedBone]) {
+    const b = state.selectedBone;
+    const fields = [
+      { path: `${b}.x`, label: 'X (좌우)', min: -45, max: 45, step: 0.5 },
+      { path: `${b}.y`, label: 'Y (높이)', min: -20, max: 85, step: 0.5 },
+      { path: `${b}.z`, label: 'Z (앞뒤)', min: -45, max: 50, step: 0.5 },
+    ];
+    if ('roll' in p[b]) fields.push({ path: `${b}.roll`, label: 'Roll (°)', min: -90, max: 90, step: 1, deg: true });
+    if ('pitch' in p[b]) fields.push({ path: `${b}.pitch`, label: 'Pitch (°)', min: -90, max: 90, step: 1, deg: true });
+    if ('yaw' in p[b]) fields.push({ path: `${b}.yaw`, label: 'Yaw (°)', min: -120, max: 120, step: 1, deg: true });
+    if ('curl' in p[b]) fields.push({ path: `${b}.curl`, label: '구부림 (Curl)', min: 0, max: 1, step: 0.02 });
+    sections.push({ title: `선택된 본: ${b}`, fields });
+  }
+  sections.push({
+    title: 'Root (몸통)',
+    fields: [
+      { path: 'root.roll', label: 'Roll (°)', min: -180, max: 180, step: 1, deg: true },
+      { path: 'root.pitch', label: 'Pitch (°)', min: -360, max: 360, step: 1, deg: true },
+      { path: 'root.yaw', label: 'Yaw (°)', min: -360, max: 360, step: 1, deg: true },
+      { path: 'root.y', label: 'Height (Y)', min: -20, max: 45, step: 0.5 },
+      { path: 'root.squash', label: 'Squash', min: 0.75, max: 1.25, step: 0.01 },
+    ],
+  });
+  sections.push({
+    title: 'Head & Ears (머리 · 귀)',
+    fields: [
+      { path: 'head.yaw', label: 'Head Yaw (°)', min: -90, max: 90, step: 1, deg: true },
+      { path: 'head.pitch', label: 'Head Pitch (°)', min: -80, max: 80, step: 1, deg: true },
+      { path: 'head.roll', label: 'Head Roll (°)', min: -60, max: 60, step: 1, deg: true },
+      { path: 'ear_l.pitch', label: '왼귀 Pitch (°)', min: -60, max: 90, step: 1, deg: true },
+      { path: 'ear_l.splay', label: '왼귀 Splay (°)', min: -45, max: 90, step: 1, deg: true },
+      { path: 'ear_r.pitch', label: '오른귀 Pitch (°)', min: -60, max: 90, step: 1, deg: true },
+      { path: 'ear_r.splay', label: '오른귀 Splay (°)', min: -45, max: 90, step: 1, deg: true },
+    ],
+  });
+  sections.push({
+    title: 'Tail (꼬리)',
+    fields: [
+      { path: 'tail.lift', label: 'Lift (°)', min: -120, max: 120, step: 1, deg: true },
+      { path: 'tail.side', label: 'Side (°)', min: -150, max: 150, step: 1, deg: true },
+      { path: 'tail.curl_up', label: 'Curl Up (°)', min: -120, max: 120, step: 1, deg: true },
+      { path: 'tail.curl_side', label: 'Curl Side (°)', min: -160, max: 160, step: 1, deg: true },
+      { path: 'tail.wave', label: 'Wave 진폭', min: 0, max: 0.6, step: 0.02 },
+    ],
+  });
+  sections.push({
+    title: 'Wings (날개)',
+    fields: [
+      { path: 'wings.flap', label: 'Flap (날갯짓)', min: -1.4, max: 1.4, step: 0.04 },
+      { path: 'wings.spread', label: 'Spread (펼침)', min: 0.4, max: 1.5, step: 0.02 },
+      { path: 'wings.pitch', label: 'Pitch (°)', min: -45, max: 45, step: 1, deg: true },
+    ],
+  });
+  sections.push({
+    title: 'Face & FX (표정 · 이펙트)',
+    fields: [
+      { path: 'eyes.open', label: '눈 뜨기', min: 0, max: 1.2, step: 0.02 },
+      { path: 'eyes.happy', label: '웃는 눈 (^ ^)', min: 0, max: 1, step: 0.02 },
+      { path: 'eyes.squint', label: '찡그린 눈 (>_<)', min: 0, max: 1, step: 0.02 },
+      { path: 'eyes.dizzy', label: '어지러운 눈 (@_@)', min: 0, max: 1, step: 0.02 },
+      { path: 'mouth.open', label: '입 벌리기 (O)', min: 0, max: 1.1, step: 0.02 },
+      { path: 'mouth.grin', label: '웃는 벌린 입 (:D)', min: 0, max: 1, step: 0.02 },
+      { path: 'fx.dust', label: '달리기 먼지', min: 0, max: 1, step: 0.02 },
+      { path: 'fx.yawn', label: '하품 이펙트', min: 0, max: 1, step: 0.02 },
+      { path: 'fx.hearts', label: '하트', min: 0, max: 1, step: 0.02 },
+      { path: 'fx.stars', label: '어지럼 별', min: 0, max: 1, step: 0.02 },
+      { path: 'fx.zzz', label: '수면 ZZZ', min: 0, max: 1, step: 0.02 },
+      { path: 'fx.purr', label: 'Motion Lines', min: 0, max: 1, step: 0.02 },
+    ],
+  });
+
+  const getPath = (obj, path) => path.split('.').reduce((a, k) => a[k], obj);
+  const setPath = (obj, path, v) => { const ks = path.split('.'); obj[ks[0]][ks[1]] = v; };
+
+  let html = '';
+  for (const sec of sections) {
+    html += `<div class="group"><div class="group-title">${sec.title}</div>`;
+    for (const f of sec.fields) {
+      const raw = getPath(p, f.path);
+      const val = f.deg ? raw * RAD2DEG : raw;
+      html += `<div class="row"><label>${f.label}</label><input type="range" data-path="${f.path}" data-deg="${f.deg ? 1 : 0}" min="${f.min}" max="${f.max}" step="${f.step}" value="${val}"/><span class="val" data-pval="${f.path}">${val.toFixed(f.step < 1 ? 2 : 0)}</span></div>`;
+    }
+    html += `</div>`;
+  }
+  body.innerHTML = html;
+  body.querySelectorAll('input[data-path]').forEach(inp => {
+    inp.addEventListener('pointerdown', () => pushUndo());
+    inp.addEventListener('input', () => {
+      const path = inp.dataset.path;
+      const isDeg = inp.dataset.deg === '1';
+      const v = parseFloat(inp.value);
+      setPath(currentPose(), path, isDeg ? v * DEG : v);
+      syncIdleLoopEnds(state.selectedKf);
+      body.querySelector(`[data-pval="${path}"]`).textContent = v.toFixed(parseFloat(inp.step) < 1 ? 2 : 0);
+      requestRender(currentPose());
+      scheduleAutoSave();
+    });
+  });
+}
+
+function renderTimeline() {
+  if (!state.clipData) return;
+  document.getElementById('inp-dur').value = state.clipData.duration.toFixed(2);
+  document.getElementById('chk-loop').checked = !!state.clipData.looped;
+  document.getElementById('tl-time').textContent = `t = ${state.t.toFixed(2)} (${(state.t * state.clipData.duration).toFixed(2)}s)`;
+  document.getElementById('tl-playhead').style.left = `${(state.t * 100).toFixed(2)}%`;
+  document.getElementById('idle-loop-badge').classList.toggle('show', isIdleLoopClip());
+
+  const ruler = document.getElementById('tl-ruler');
+  ruler.querySelectorAll('.kf-dot, .kf-ratio, .kf-sec, .kf-hit-tag').forEach(e => e.remove());
+  const dur = state.clipData.duration;
+  state.clipData.keyframes.forEach((kf, idx) => {
+    const isSel = idx === state.selectedKf;
+    const isHov = idx === state.hoveredKf || idx === state.draggingKf;
+    const sec = kf.t * dur;
+    const dot = document.createElement('div');
+    dot.className = 'kf-dot' + (isSel ? ' selected' : '') + (kf.hit ? ' hit' : '');
+    dot.style.left = `${(kf.t * 100).toFixed(2)}%`;
+    dot.addEventListener('pointerdown', (e) => {
+      e.stopPropagation();
+      state.playing = false; state.previewMotion = false; updatePlayBtn();
+      state.selectedKf = idx; state.hoveredKf = idx; state.t = kf.t;
+      hideEmptyTimelineHover();
+      renderTimeline(); renderInspector(); requestRender(currentPose());
+      if (idx === 0 || idx === state.clipData.keyframes.length - 1) return;
+      state.draggingKf = idx; pushUndo();
+      const rect = ruler.getBoundingClientRect();
+      const onMove = (ev) => {
+        const minT = state.clipData.keyframes[idx - 1].t + 0.01;
+        const maxT = state.clipData.keyframes[idx + 1].t - 0.01;
+        const nt = Math.max(minT, Math.min(maxT, (ev.clientX - rect.left) / rect.width));
+        kf.t = nt; state.t = nt; renderTimeline(); updateToyPropUI();
+      };
+      const onUp = () => {
+        state.draggingKf = -1;
+        window.removeEventListener('pointermove', onMove);
+        window.removeEventListener('pointerup', onUp);
+        renderTimeline(); scheduleAutoSave();
+      };
+      window.addEventListener('pointermove', onMove);
+      window.addEventListener('pointerup', onUp);
+    });
+    ruler.appendChild(dot);
+
+    if (kf.hit) {
+      const htag = document.createElement('div');
+      htag.className = 'kf-hit-tag';
+      htag.style.left = `${(kf.t * 100).toFixed(2)}%`;
+      htag.textContent = '⚡Hit';
+      ruler.appendChild(htag);
+    }
+    const rEl = document.createElement('div');
+    rEl.className = 'kf-ratio' + (isSel ? ' selected' : '') + (isHov ? ' hovered' : '');
+    rEl.dataset.kfIdx = String(idx);
+    rEl.style.left = `${(kf.t * 100).toFixed(2)}%`;
+    rEl.textContent = kf.t.toFixed(2);
+    ruler.appendChild(rEl);
+
+    const sEl = document.createElement('div');
+    sEl.className = 'kf-sec' + (isSel ? ' selected' : '') + (isHov ? ' hovered' : '');
+    sEl.dataset.kfIdx = String(idx);
+    sEl.style.left = `${(kf.t * 100).toFixed(2)}%`;
+    sEl.textContent = `${sec.toFixed(2)}s`;
+    ruler.appendChild(sEl);
+  });
+  updateToyPropUI();
+}
+
+function hideEmptyTimelineHover() {
+  document.getElementById('tl-hover-line').style.display = 'none';
+  document.getElementById('tl-hover-ratio').style.display = 'none';
+  document.getElementById('tl-hover-sec').style.display = 'none';
+}
+function setHoveredKf(idx) {
+  if (state.hoveredKf === idx) return;
+  state.hoveredKf = idx;
+  document.getElementById('tl-ruler').querySelectorAll('.kf-ratio, .kf-sec').forEach(el => {
+    const k = parseInt(el.dataset.kfIdx, 10);
+    el.classList.toggle('hovered', k === idx || k === state.draggingKf);
+  });
+}
+function updateTimelineHover(clientX) {
+  if (!state.clipData || state.draggingKf >= 0) return;
+  const ruler = document.getElementById('tl-ruler');
+  const rect = ruler.getBoundingClientRect();
+  if (rect.width <= 1) return;
+  const localX = Math.max(0, Math.min(rect.width, clientX - rect.left));
+  const rawT = localX / rect.width;
+  let hitIdx = -1, bestDx = 10.5;
+  state.clipData.keyframes.forEach((kf, idx) => {
+    const dx = Math.abs(kf.t * rect.width - localX);
+    if (dx < bestDx) { bestDx = dx; hitIdx = idx; }
+  });
+  if (hitIdx >= 0) { setHoveredKf(hitIdx); hideEmptyTimelineHover(); }
+  else {
+    setHoveredKf(-1);
+    const pct = `${(rawT * 100).toFixed(2)}%`;
+    const hL = document.getElementById('tl-hover-line');
+    const hR = document.getElementById('tl-hover-ratio');
+    const hS = document.getElementById('tl-hover-sec');
+    hL.style.left = pct; hL.style.display = 'block';
+    hR.style.left = pct; hR.textContent = rawT.toFixed(2); hR.style.display = 'block';
+    hS.style.left = pct; hS.textContent = `${(rawT * state.clipData.duration).toFixed(2)}s`; hS.style.display = 'block';
+  }
+}
+
+function drawStage() {
+  const cv = document.getElementById('stage');
+  const ctx = cv.getContext('2d');
+  ctx.clearRect(0, 0, cv.width, cv.height);
+  if (state.img) ctx.drawImage(state.img, 0, 0);
+  if (state.toyProp.enabled && state.toyProp.screen) {
+    const tp = state.toyProp.screen;
+    ctx.save();
+    ctx.setLineDash([5, 4]);
+    ctx.lineWidth = 1.6;
+    ctx.strokeStyle = tp.edge_gap_px <= 20 ? 'rgba(63,185,80,0.72)' : 'rgba(248,81,73,0.65)';
+    ctx.beginPath(); ctx.arc(tp.sx, tp.sy, tp.r + 7, 0, Math.PI * 2); ctx.stroke();
+    ctx.restore();
+  }
+  if (!state.showBones || !state.bones.length) return;
+  const byId = {};
+  for (const b of state.bones) byId[b.id] = b;
+  ctx.save();
+  ctx.lineWidth = 2;
+  ctx.strokeStyle = 'rgba(220,230,250,0.45)';
+  for (const b of state.bones) {
+    if (b.parent && byId[b.parent]) {
+      ctx.beginPath(); ctx.moveTo(byId[b.parent].sx, byId[b.parent].sy); ctx.lineTo(b.sx, b.sy); ctx.stroke();
+    }
+  }
+  const sorted = [...state.bones].sort((a, b) => a.depth - b.depth);
+  for (const b of sorted) {
+    const sel = b.id === state.selectedBone;
+    ctx.beginPath(); ctx.arc(b.sx, b.sy, sel ? 8.5 : 6.2, 0, Math.PI * 2);
+    ctx.fillStyle = BONE_COLORS[b.id] || '#fff'; ctx.fill();
+    ctx.lineWidth = sel ? 2.5 : 1.5; ctx.strokeStyle = sel ? '#fff' : '#111318'; ctx.stroke();
+  }
+  ctx.restore();
+}
+
+let pendingPose = null;
+async function requestRender(pose) {
+  pendingPose = pose;
+  if (state.renderBusy) { state.renderQueued = true; return; }
+  state.renderBusy = true;
+  try {
+    const cv = document.getElementById('stage');
+    const react = computeToyReaction();
+    const res = await apiPost('/api/render', {
+      pose: pendingPose,
+      character: state.character,
+      wings: state.wings,
+      accessory: state.accessory,
+      outline_style: state.outline,
+      view_yaw: state.viewYaw,
+      scale: 2.15,
+      width: cv.width,
+      height: cv.height,
+      toy_prop: {
+        enabled: state.toyProp.enabled, kind: state.toyProp.kind,
+        x: state.toyProp.x, z: state.toyProp.z, nudge: react.nudge, hop: react.hop,
+      },
+    });
+    state.bones = res.bones || [];
+    state.toyProp.screen = res.toy_prop || null;
+    updateToyPropUI();
+    const img = new Image();
+    img.onload = () => { state.img = img; drawStage(); };
+    img.src = 'data:image/png;base64,' + res.png_base64;
+  } finally {
+    state.renderBusy = false;
+    if (state.renderQueued) { state.renderQueued = false; requestRender(pendingPose); }
+  }
+}
+
+async function scrubTo(t) {
+  state.t = Math.max(0, Math.min(1, t));
+  state.previewMotion = true;
+  renderTimeline();
+  const res = await apiPost('/api/eval-seq', { clip: state.clipData, t: state.t });
+  if (res.pose) requestRender(res.pose);
+}
+
+let lastAnimMs = 0;
+function animLoop(now) {
+  if (state.playing && state.clipData) {
+    const dt = Math.min(0.05, (now - lastAnimMs) / 1000 || 0.016);
+    lastAnimMs = now;
+    let nt = state.t + (dt * state.speed) / Math.max(0.15, state.clipData.duration);
+    if (nt >= 1.0) {
+      if (state.clipData.looped) nt = nt % 1.0;
+      else { nt = 1.0; state.playing = false; updatePlayBtn(); }
+    }
+    scrubTo(nt);
+  } else lastAnimMs = now;
+  requestAnimationFrame(animLoop);
+}
+function updatePlayBtn() { document.getElementById('btn-play').textContent = state.playing ? '⏸ 일시정지' : '▶ 재생'; }
+function onClipEdited(autoSave = true) {
+  renderTimeline(); renderInspector(); requestRender(currentPose());
+  if (autoSave) scheduleAutoSave();
+}
+async function selectClip(name) {
+  state.playing = false; state.previewMotion = false; updatePlayBtn();
+  state.clipName = name; state.undoStack = []; state.redoStack = [];
+  const meta = state.clipsMeta.find(m => m.name === name);
+  document.getElementById('cur-clip-badge').textContent = meta ? meta.label : name;
+  if (name === 'toyKick' || name === 'rimKick' || name === 'toyPush') {
+    state.toyProp.enabled = true; state.toyProp.x = 4.5; state.toyProp.z = 46.0;
+  }
+  const existing = state.pack.clips.find(c => c.clip === name);
+  state.clipData = existing ? deepClone(existing) : await apiGet(`/api/clip-default?clip=${encodeURIComponent(name)}`);
+  state.selectedKf = 0; syncIdleLoopEnds(0); state.t = state.clipData.keyframes[0].t;
+  updateToyPropUI(); drawBranchTree(); onClipEdited(false);
+}
+
+function applyBoneDrag(bone, dmx, dmy, shiftDepth) {
+  const p = currentPose();
+  if (bone.id === 'tail_tip') {
+    const [sx, sy] = bone.dx, [lx, ly] = bone.dy;
+    const det = sx * ly - sy * lx;
+    if (Math.abs(det) > 1e-4) {
+      const ds = (dmx * ly - dmy * lx) / det, dl = (sx * dmy - sy * dmx) / det;
+      p.tail.side = Math.max(-2.6, Math.min(2.6, p.tail.side + ds * 0.08));
+      p.tail.lift = Math.max(-2.1, Math.min(2.1, p.tail.lift + dl * 0.08));
+    }
+    return;
+  }
+  if (bone.id === 'ear_l' || bone.id === 'ear_r') {
+    const [sx, sy] = bone.dx, [px, py] = bone.dy;
+    const det = sx * py - sy * px;
+    if (Math.abs(det) > 1e-4) {
+      const ds = (dmx * py - dmy * px) / det, dp = (sx * dmy - sy * dmx) / det;
+      p[bone.id].splay = Math.max(-0.8, Math.min(1.5, p[bone.id].splay + ds * 0.12));
+      p[bone.id].pitch = Math.max(-1.05, Math.min(1.55, p[bone.id].pitch + dp * 0.12));
+    } else {
+      const l2 = sx * sx + sy * sy;
+      if (l2 > 0.04) {
+        p[bone.id].splay = Math.max(-0.8, Math.min(1.5, p[bone.id].splay + ((dmx * sx + dmy * sy) / l2) * 0.12));
+      }
+      const p2 = px * px + py * py;
+      if (p2 > 0.04) {
+        p[bone.id].pitch = Math.max(-1.05, Math.min(1.55, p[bone.id].pitch + ((dmx * px + dmy * py) / p2) * 0.12));
+      }
+    }
+    return;
+  }
+  const axes = [{ key: 'x', v: bone.dx }, { key: 'y', v: bone.dy }, { key: 'z', v: bone.dz }];
+  let bestPair = [0, 1], bestDet = -1;
+  for (let i = 0; i < 3; i++) for (let j = i + 1; j < 3; j++) {
+    const area = Math.abs(axes[i].v[0] * axes[j].v[1] - axes[i].v[1] * axes[j].v[0]);
+    if (area > bestDet) { bestDet = area; bestPair = [i, j]; }
+  }
+  const target = p[bone.id]; if (!target) return;
+  if (shiftDepth) {
+    const ax = axes[3 - bestPair[0] - bestPair[1]];
+    const len2 = ax.v[0] * ax.v[0] + ax.v[1] * ax.v[1];
+    const delta = len2 > 0.04 ? (dmx * ax.v[0] + dmy * ax.v[1]) / len2 : dmy * -0.25;
+    target[ax.key] = Math.max(-50, Math.min(85, target[ax.key] + delta));
+  } else if (bestDet > 1e-4) {
+    const a = axes[bestPair[0]], b = axes[bestPair[1]];
+    const det = a.v[0] * b.v[1] - a.v[1] * b.v[0];
+    target[a.key] = Math.max(-50, Math.min(85, target[a.key] + (dmx * b.v[1] - dmy * b.v[0]) / det));
+    target[b.key] = Math.max(-50, Math.min(85, target[b.key] + (a.v[0] * dmy - a.v[1] * dmx) / det));
+  }
+}
+
+function setupStageInteraction() {
+  const host = document.getElementById('canvas-host');
+  const cv = document.getElementById('stage');
+  host.addEventListener('contextmenu', e => e.preventDefault());
+  let dragMode = null, dragBoneId = null, lastClientX = 0, lastCanvasX = 0, lastCanvasY = 0;
+
+  host.addEventListener('dblclick', () => {
+    state.viewYaw = -Math.PI / 4; updateYawPill(); requestRender(currentPose());
+  });
+  host.addEventListener('pointerdown', (e) => {
+    if (e.button !== 0 && e.button !== 2) return;
+    lastClientX = e.clientX;
+    const rect = cv.getBoundingClientRect();
+    const inside = e.clientX >= rect.left && e.clientX <= rect.right && e.clientY >= rect.top && e.clientY <= rect.bottom;
+    if (e.button === 0 && inside) {
+      const mx = (e.clientX - rect.left) * (cv.width / rect.width);
+      const my = (e.clientY - rect.top) * (cv.height / rect.height);
+      lastCanvasX = mx; lastCanvasY = my;
+      let hit = null, bestD = 16;
+      if (state.showBones) {
+        for (const b of state.bones) {
+          const d = Math.hypot(mx - b.sx, my - b.sy);
+          if (d < bestD) { bestD = d; hit = b; }
+        }
+      }
+      if (hit) {
+        state.playing = false; state.previewMotion = false; updatePlayBtn();
+        state.selectedBone = hit.id;
+        document.getElementById('sel-bone-info').textContent = `선택된 본: ${hit.label}`;
+        dragMode = 'bone'; dragBoneId = hit.id; pushUndo();
+        cv.classList.add('dragging'); host.setPointerCapture(e.pointerId);
+        renderInspector(); drawStage(); return;
+      }
+      if (state.toyProp.enabled && state.toyProp.screen) {
+        const tp = state.toyProp.screen;
+        if (Math.hypot(mx - tp.sx, my - tp.sy) <= tp.r + 10) {
+          dragMode = 'toy'; cv.classList.add('dragging'); host.setPointerCapture(e.pointerId); return;
+        }
+      }
+    }
+    dragMode = 'orbit'; host.classList.add('orbiting'); cv.classList.add('dragging'); host.setPointerCapture(e.pointerId);
+  });
+  host.addEventListener('pointermove', (e) => {
+    if (!dragMode) return;
+    if (dragMode === 'orbit') {
+      state.viewYaw += (e.clientX - lastClientX) * 0.012;
+      lastClientX = e.clientX; updateYawPill(); requestRender(currentPose()); return;
+    }
+    const rect = cv.getBoundingClientRect();
+    const mx = (e.clientX - rect.left) * (cv.width / rect.width);
+    const my = (e.clientY - rect.top) * (cv.height / rect.height);
+    const dx = mx - lastCanvasX, dy = my - lastCanvasY;
+    lastCanvasX = mx; lastCanvasY = my;
+    if (dragMode === 'toy') {
+      const tp = state.toyProp.screen;
+      if (tp && tp.dx && tp.dz) {
+        const [ax, ay] = tp.dx, [bx, by] = tp.dz;
+        const det = ax * by - ay * bx;
+        if (Math.abs(det) > 1e-4) {
+          state.toyProp.x = Math.max(-85, Math.min(85, state.toyProp.x + (dx * by - dy * bx) / det));
+          state.toyProp.z = Math.max(-85, Math.min(130, state.toyProp.z + (ax * dy - ay * dx) / det));
+          requestRender(currentPose());
+        }
+      }
+      return;
+    }
+    if (dragMode === 'bone') {
+      const bone = state.bones.find(b => b.id === dragBoneId);
+      if (bone) {
+        applyBoneDrag(bone, dx, dy, e.shiftKey);
+        syncIdleLoopEnds(state.selectedKf);
+        renderInspector(); requestRender(currentPose());
+      }
+    }
+  });
+  const end = () => {
+    if (dragMode === 'bone') scheduleAutoSave();
+    dragMode = null; dragBoneId = null; host.classList.remove('orbiting'); cv.classList.remove('dragging');
+  };
+  host.addEventListener('pointerup', end);
+  host.addEventListener('pointercancel', end);
+}
+
+async function init() {
+  const data = await apiGet('/api/state');
+  state.pack = data.pack; state.clipsMeta = data.clips_meta;
+  updateLiveBadge(data.cakecursor_running);
+  const fillSel = (id, items, cur) => {
+    document.getElementById(id).innerHTML = items.map(it => `<option value="${it.key}" ${it.key === cur ? 'selected' : ''}>${it.label}</option>`).join('');
+  };
+  fillSel('sel-char', data.characters, state.character);
+  fillSel('sel-acc', data.accessories, state.accessory);
+  fillSel('sel-outline', data.outlines, state.outline);
+  fillSel('sel-toy-kind', data.toys || [], state.toyProp.kind);
+
+  document.getElementById('sel-char').onchange = (e) => { state.character = e.target.value; requestRender(currentPose()); };
+  document.getElementById('chk-wings').onchange = (e) => { state.wings = e.target.checked; requestRender(currentPose()); };
+  document.getElementById('sel-acc').onchange = (e) => { state.accessory = e.target.value; requestRender(currentPose()); };
+  document.getElementById('sel-outline').onchange = (e) => { state.outline = e.target.value; requestRender(currentPose()); };
+  document.getElementById('chk-bones').onchange = (e) => { state.showBones = e.target.checked; drawStage(); };
+  document.getElementById('chk-toy-prop').onchange = (e) => { state.toyProp.enabled = e.target.checked; updateToyPropUI(); requestRender(currentPose()); };
+  document.getElementById('sel-toy-kind').onchange = (e) => { state.toyProp.kind = e.target.value; requestRender(currentPose()); };
+
+  document.getElementById('btn-undo').onclick = doUndo;
+  document.getElementById('btn-redo').onclick = doRedo;
+  document.getElementById('btn-save').onclick = () => saveLive(false);
+  document.getElementById('btn-live-play').onclick = async () => {
+    await saveLive(true);
+    const res = await apiPost('/api/trigger-live', { clip: state.clipName });
+    updateLiveBadge(res.cakecursor_running);
+    showToast(res.cakecursor_running ? `CakeCursor에서 '${state.clipName}' 재생 전송!` : 'CakeCursor.exe가 실행 중이 아닙니다.');
+  };
+  document.getElementById('btn-reset-clip').onclick = async () => {
+    const res = await apiPost('/api/reset-clip', { clip: state.clipName });
+    if (res.ok) {
+      state.pack = res.pack; state.clipData = res.default_clip; state.selectedKf = 0; state.t = 0;
+      drawBranchTree(); onClipEdited(false); showToast('기본값 복원 완료');
+    }
+  };
+  document.getElementById('btn-reset-all').onclick = async () => {
+    if (!confirm('모든 커스텀 애니메이션과 분기 규칙을 기본값으로 되돌릴까요?')) return;
+    const res = await apiPost('/api/reset-all', {});
+    if (res.ok) { state.pack = res.pack; renderRulesPanel(); await selectClip(state.clipName); showToast('전체 복원 완료'); }
+  };
+
+  document.getElementById('btn-play').onclick = () => {
+    state.playing = !state.playing; state.previewMotion = state.playing;
+    if (state.playing && state.t >= 0.99) state.t = 0;
+    updatePlayBtn();
+  };
+  document.getElementById('sel-speed').onchange = (e) => { state.speed = parseFloat(e.target.value); };
+  document.getElementById('chk-loop').onchange = (e) => { state.clipData.looped = e.target.checked; scheduleAutoSave(); };
+  document.getElementById('inp-dur').onchange = (e) => {
+    state.clipData.duration = Math.max(0.15, Math.min(20, parseFloat(e.target.value) || 1.0));
+    renderTimeline(); scheduleAutoSave();
+  };
+
+  const ruler = document.getElementById('tl-ruler');
+  ruler.addEventListener('pointermove', (e) => updateTimelineHover(e.clientX));
+  ruler.addEventListener('pointerleave', () => { if (state.draggingKf < 0) { setHoveredKf(-1); hideEmptyTimelineHover(); } });
+  ruler.addEventListener('pointerdown', (e) => {
+    state.playing = false; updatePlayBtn();
+    const rect = ruler.getBoundingClientRect();
+    const go = (ev) => { scrubTo((ev.clientX - rect.left) / rect.width); updateTimelineHover(ev.clientX); };
+    go(e);
+    const onUp = () => { window.removeEventListener('pointermove', go); window.removeEventListener('pointerup', onUp); };
+    window.addEventListener('pointermove', go); window.addEventListener('pointerup', onUp);
+  });
+
+  document.getElementById('btn-kf-add').onclick = async () => {
+    pushUndo();
+    const res = await apiPost('/api/eval-seq', { clip: state.clipData, t: state.t });
+    const t = Math.max(0.01, Math.min(0.99, state.t));
+    state.clipData.keyframes.push({ t, hit: false, pose: res.pose || deepClone(currentPose()) });
+    state.clipData.keyframes.sort((a, b) => a.t - b.t);
+    state.selectedKf = state.clipData.keyframes.findIndex(k => Math.abs(k.t - t) < 1e-5);
+    onClipEdited(true);
+  };
+  const doCopy = () => { const s = state.clipData.keyframes[state.selectedKf]; state.copiedKf = deepClone({ pose: s.pose, hit: s.hit }); showToast('키프레임 복사됨'); };
+  const doPaste = () => {
+    if (!state.copiedKf) return showToast('복사된 키프레임이 없습니다.');
+    pushUndo();
+    const d = state.clipData.keyframes[state.selectedKf];
+    d.pose = deepClone(state.copiedKf.pose); d.hit = !!state.copiedKf.hit;
+    syncIdleLoopEnds(state.selectedKf); onClipEdited(true); showToast('키프레임 붙여넣기 완료');
+  };
+  document.getElementById('btn-kf-copy').onclick = doCopy;
+  document.getElementById('btn-kf-paste').onclick = doPaste;
+  document.getElementById('btn-kf-hit').onclick = () => {
+    pushUndo();
+    state.clipData.keyframes[state.selectedKf].hit = !state.clipData.keyframes[state.selectedKf].hit;
+    onClipEdited(true);
+  };
+  document.getElementById('btn-kf-del').onclick = () => {
+    if (state.clipData.keyframes.length <= 2) return showToast('최소 2개의 키프레임이 필요합니다.');
+    if (state.selectedKf === 0 || state.selectedKf === state.clipData.keyframes.length - 1) return showToast('시작/끝 키프레임은 삭제할 수 없습니다.');
+    pushUndo();
+    state.clipData.keyframes.splice(state.selectedKf, 1);
+    state.selectedKf = Math.max(0, state.selectedKf - 1);
+    state.t = state.clipData.keyframes[state.selectedKf].t;
+    onClipEdited(true);
+  };
+
+  window.addEventListener('keydown', (e) => {
+    const inInput = e.target.tagName === 'INPUT' || e.target.tagName === 'SELECT';
+    if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 's') { e.preventDefault(); saveLive(false); }
+    if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'z' && !inInput) { e.preventDefault(); doUndo(); }
+    if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'y' && !inInput) { e.preventDefault(); doRedo(); }
+    if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'c' && !inInput) { e.preventDefault(); doCopy(); }
+    if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'v' && !inInput) { e.preventDefault(); doPaste(); }
+    if (e.code === 'Space' && !inInput) { e.preventDefault(); document.getElementById('btn-play').click(); }
+  });
+
+  setupStageInteraction();
+  renderRulesPanel();
+  updateYawPill();
+  await selectClip('idleSitTilt');
+  requestAnimationFrame(animLoop);
+}
+
+init();
+</script>
+</body>
+</html>
