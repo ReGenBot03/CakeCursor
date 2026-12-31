@@ -1,7 +1,7 @@
 use std::ffi::c_void;
 use std::ptr::{null, null_mut};
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -26,20 +26,30 @@ pub enum SoundId {
 
 const SOUND_COUNT: usize = 12;
 
-static RAW_WAVS: [&[u8]; SOUND_COUNT] = [
-    include_bytes!("../assets/sounds/meow1.wav"),
-    include_bytes!("../assets/sounds/meow2.wav"),
-    include_bytes!("../assets/sounds/meow3.wav"),
-    include_bytes!("../assets/sounds/meow4.wav"),
-    include_bytes!("../assets/sounds/yawn.wav"),
-    include_bytes!("../assets/sounds/pat.wav"),
-    include_bytes!("../assets/sounds/pats.wav"),
-    include_bytes!("../assets/sounds/rub.wav"),
-    include_bytes!("../assets/sounds/drop.wav"),
-    include_bytes!("../assets/sounds/fall.wav"),
-    include_bytes!("../assets/sounds/purr.wav"),
-    include_bytes!("../assets/sounds/scratch.wav"),
+/// 4-bit IMA-ADPCM blobs compiled at build time from `assets/sounds/*.wav` (`~683 KB -> ~171 KB`).
+static RAW_ADPCM: [&[u8]; SOUND_COUNT] = [
+    include_bytes!(concat!(env!("OUT_DIR"), "/meow1.adpcm")),
+    include_bytes!(concat!(env!("OUT_DIR"), "/meow2.adpcm")),
+    include_bytes!(concat!(env!("OUT_DIR"), "/meow3.adpcm")),
+    include_bytes!(concat!(env!("OUT_DIR"), "/meow4.adpcm")),
+    include_bytes!(concat!(env!("OUT_DIR"), "/yawn.adpcm")),
+    include_bytes!(concat!(env!("OUT_DIR"), "/pat.adpcm")),
+    include_bytes!(concat!(env!("OUT_DIR"), "/pats.adpcm")),
+    include_bytes!(concat!(env!("OUT_DIR"), "/rub.adpcm")),
+    include_bytes!(concat!(env!("OUT_DIR"), "/drop.adpcm")),
+    include_bytes!(concat!(env!("OUT_DIR"), "/fall.adpcm")),
+    include_bytes!(concat!(env!("OUT_DIR"), "/purr.adpcm")),
+    include_bytes!(concat!(env!("OUT_DIR"), "/scratch.adpcm")),
 ];
+
+const IMA_STEP_TABLE: [i32; 89] = [
+    7, 8, 9, 10, 11, 12, 13, 14, 16, 17, 19, 21, 23, 25, 28, 31, 34, 37, 41, 45, 50, 55, 60, 66,
+    73, 80, 88, 97, 107, 118, 130, 143, 157, 173, 190, 209, 230, 253, 279, 307, 337, 371, 408, 449,
+    494, 544, 598, 658, 724, 796, 876, 963, 1060, 1166, 1282, 1411, 1552, 1707, 1878, 2066, 2272,
+    2499, 2749, 3024, 3327, 3660, 4026, 4428, 4871, 5358, 5894, 6484, 7132, 7845, 8630, 9493,
+    10442, 11487, 12635, 13899, 15289, 16818, 18500, 20350, 22385, 24623, 27086, 29794, 32767,
+];
+const IMA_INDEX_TABLE: [i32; 16] = [-1, -1, -1, -1, 2, 4, 6, 8, -1, -1, -1, -1, 2, 4, 6, 8];
 
 impl SoundId {
     fn loop_window(self) -> Option<(f64, f64)> {
@@ -51,71 +61,87 @@ impl SoundId {
 }
 
 struct DecodedClip {
-    samples: Vec<f32>,
+    samples: Vec<i16>,
     sample_rate: u32,
 }
 
-fn decode_wav_mono(bytes: &'static [u8]) -> Option<DecodedClip> {
-    if bytes.len() < 44 || &bytes[0..4] != b"RIFF" || &bytes[8..12] != b"WAVE" {
+fn decode_ima_adpcm_mono(bytes: &'static [u8]) -> Option<DecodedClip> {
+    if bytes.len() < 12 {
         return None;
     }
-    let mut pos = 12usize;
-    let mut sample_rate = 0u32;
-    let mut channels = 0usize;
-    let mut bits_per_sample = 0u16;
-    let mut audio_format = 0u16;
-    let mut data_slice: Option<&[u8]> = None;
+    let sample_rate = u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]);
+    let frame_count = u32::from_le_bytes([bytes[4], bytes[5], bytes[6], bytes[7]]) as usize;
+    let init_pred = i16::from_le_bytes([bytes[8], bytes[9]]);
+    let init_idx = bytes[10];
+    if sample_rate == 0 || frame_count == 0 || init_idx > 88 {
+        return None;
+    }
+    let mut out = Vec::with_capacity(frame_count);
+    out.push(init_pred);
+    let mut pred = init_pred as i32;
+    let mut idx = init_idx as i32;
 
-    while pos + 8 <= bytes.len() {
-        let id = &bytes[pos..pos + 4];
-        let sz = u32::from_le_bytes([
-            bytes[pos + 4],
-            bytes[pos + 5],
-            bytes[pos + 6],
-            bytes[pos + 7],
-        ]) as usize;
-        pos += 8;
-        let end = pos.saturating_add(sz).min(bytes.len());
-        let chunk = &bytes[pos..end];
-        if id == b"fmt " && chunk.len() >= 16 {
-            audio_format = u16::from_le_bytes([chunk[0], chunk[1]]);
-            channels = u16::from_le_bytes([chunk[2], chunk[3]]) as usize;
-            sample_rate = u32::from_le_bytes([chunk[4], chunk[5], chunk[6], chunk[7]]);
-            bits_per_sample = u16::from_le_bytes([chunk[14], chunk[15]]);
-        } else if id == b"data" {
-            data_slice = Some(chunk);
+    let payload = &bytes[12..];
+    for &byte in payload {
+        for shift in [0u8, 4u8] {
+            if out.len() >= frame_count {
+                break;
+            }
+            let nibble = (byte >> shift) & 0x0F;
+            let step = IMA_STEP_TABLE[idx as usize];
+            let mut vpdiff = step >> 3;
+            if (nibble & 4) != 0 {
+                vpdiff += step;
+            }
+            if (nibble & 2) != 0 {
+                vpdiff += step >> 1;
+            }
+            if (nibble & 1) != 0 {
+                vpdiff += step >> 2;
+            }
+            pred = if (nibble & 8) != 0 {
+                (pred - vpdiff).clamp(-32768, 32767)
+            } else {
+                (pred + vpdiff).clamp(-32768, 32767)
+            };
+            idx = (idx + IMA_INDEX_TABLE[nibble as usize]).clamp(0, 88);
+            out.push(pred as i16);
         }
-        // RIFF chunks are word-aligned (padded to even byte boundary)
-        pos = end + (sz & 1);
     }
-
-    if audio_format != 1 || bits_per_sample != 16 || channels == 0 || sample_rate == 0 {
+    if out.len() < 2 {
         return None;
-    }
-    let data = data_slice?;
-    let frame_bytes = channels * 2;
-    let frame_count = data.len() / frame_bytes;
-    if frame_count == 0 {
-        return None;
-    }
-    let mut mono = Vec::with_capacity(frame_count);
-    let inv_norm = 1.0_f32 / (32768.0_f32 * channels as f32);
-    for frame in data.chunks_exact(frame_bytes) {
-        let mut sum = 0.0_f32;
-        for ch in frame.chunks_exact(2) {
-            sum += i16::from_le_bytes([ch[0], ch[1]]) as f32;
-        }
-        mono.push(sum * inv_norm);
     }
     Some(DecodedClip {
-        samples: mono,
+        samples: out,
         sample_rate,
     })
+}
+
+struct ClipBank {
+    slots: [OnceLock<Option<DecodedClip>>; SOUND_COUNT],
+}
+
+impl ClipBank {
+    fn new() -> Self {
+        Self {
+            slots: std::array::from_fn(|_| OnceLock::new()),
+        }
+    }
+
+    fn get(&self, id: SoundId) -> Option<&DecodedClip> {
+        let idx = id as usize;
+        self.slots[idx]
+            .get_or_init(|| decode_ima_adpcm_mono(RAW_ADPCM[idx]))
+            .as_ref()
+    }
 }
 
 const OUT_RATE: u32 = 48_000;
 const BLOCK_FRAMES: usize = 480;
 const NUM_BUFFERS: usize = 5;
+/// Keep `waveOut` warm for ~1.5s after the last voice completes so rapid clicks have zero open latency,
+/// then close `waveOut` and block on `Condvar` (0 wakeups/sec, letting `audiodg.exe` & CPU sleep!).
+const IDLE_CLOSE_BLOCKS: u32 = 150;
 
 struct Voice {
     sound: SoundId,
@@ -191,13 +217,13 @@ extern "system" {
 }
 
 pub struct SoundEngine {
-    clips: Arc<[Option<DecodedClip>; SOUND_COUNT]>,
-    mixer: Arc<Mutex<MixerState>>,
+    clips: Arc<ClipBank>,
+    mixer: Arc<(Mutex<MixerState>, Condvar)>,
     enabled: Arc<AtomicBool>,
     master_vol_bits: Arc<AtomicU32>,
     stop_flag: Arc<AtomicBool>,
     worker: Option<thread::JoinHandle<()>>,
-    last_meow_at: Option<Instant>,
+    last_meow_at: [Option<Instant>; 3],
     last_pat_at: Option<Instant>,
     last_meow_idx: Option<usize>,
     rng_state: u64,
@@ -205,10 +231,8 @@ pub struct SoundEngine {
 
 impl SoundEngine {
     pub fn new(enabled: bool, volume: f32) -> Self {
-        let clips_arr: [Option<DecodedClip>; SOUND_COUNT] =
-            std::array::from_fn(|i| decode_wav_mono(RAW_WAVS[i]));
-        let clips = Arc::new(clips_arr);
-        let mixer = Arc::new(Mutex::new(MixerState::default()));
+        let clips = Arc::new(ClipBank::new());
+        let mixer = Arc::new((Mutex::new(MixerState::default()), Condvar::new()));
         let enabled_flag = Arc::new(AtomicBool::new(enabled));
         let master_vol_bits = Arc::new(AtomicU32::new(volume.clamp(0.0, 1.5).to_bits()));
         let stop_flag = Arc::new(AtomicBool::new(false));
@@ -239,7 +263,7 @@ impl SoundEngine {
             master_vol_bits,
             stop_flag,
             worker,
-            last_meow_at: None,
+            last_meow_at: [None; 3],
             last_pat_at: None,
             last_meow_idx: None,
             rng_state,
@@ -264,6 +288,8 @@ impl SoundEngine {
         self.enabled.store(on, Ordering::Relaxed);
         if !on {
             self.hush();
+        } else {
+            self.mixer.1.notify_one();
         }
     }
 
@@ -273,7 +299,7 @@ impl SoundEngine {
     }
 
     pub fn hush(&mut self) {
-        if let Ok(mut m) = self.mixer.lock() {
+        if let Ok(mut m) = self.mixer.0.lock() {
             m.voices.clear();
             m.loops_active = [false; 1];
         }
@@ -292,12 +318,12 @@ impl SoundEngine {
         if !self.is_enabled() {
             return;
         }
-        let Some(sr) = self.clips[id as usize].as_ref().map(|c| c.sample_rate) else {
+        let Some(sr) = self.clips.get(id).map(|c| c.sample_rate) else {
             return;
         };
         let jitter = 1.0 + (self.next_rand01() - 0.5) * vary;
         let step = (sr as f64 / OUT_RATE as f64) * (rate * jitter).max(0.1);
-        if let Ok(mut m) = self.mixer.lock() {
+        if let Ok(mut m) = self.mixer.0.lock() {
             if m.voices.len() < 24 {
                 m.voices.push(Voice {
                     sound: id,
@@ -313,6 +339,7 @@ impl SoundEngine {
                     is_yawn_voice: is_yawn,
                     is_scratch_voice: is_scratch,
                 });
+                self.mixer.1.notify_one();
             }
         }
     }
@@ -330,12 +357,12 @@ impl SoundEngine {
             return;
         };
         let want = want && self.is_enabled();
-        let Ok(mut m) = self.mixer.lock() else {
+        let Ok(mut m) = self.mixer.0.lock() else {
             return;
         };
         let active = m.loops_active[slot];
         if want && !active {
-            let Some(clip) = self.clips[id as usize].as_ref() else {
+            let Some(clip) = self.clips.get(id) else {
                 return;
             };
             let Some((start_s, len_s)) = id.loop_window() else {
@@ -364,6 +391,7 @@ impl SoundEngine {
                 is_yawn_voice: false,
                 is_scratch_voice: false,
             });
+            self.mixer.1.notify_one();
         } else if !want && active {
             m.loops_active[slot] = false;
             let tau_samples = ((fade_out_sec.max(0.02) / 3.0) * OUT_RATE as f64) as f32;
@@ -420,27 +448,29 @@ impl SoundEngine {
         }
     }
 
-    pub fn on_meow(&mut self, loud: f64, ch: CharacterId) {
+    pub fn on_meow_slot(&mut self, slot: usize, loud: f64, ch: CharacterId) {
         let gain = if loud > 0.5 { 0.80 } else { 0.68 };
+        let idx = slot.min(2);
         let now = Instant::now();
-        if let Some(prev) = self.last_meow_at {
-            if now.duration_since(prev).as_secs_f64() < 0.32 {
+        if let Some(prev) = self.last_meow_at[idx] {
+            if now.duration_since(prev).as_secs_f64() < 0.30 {
                 return;
             }
         }
-        self.last_meow_at = Some(now);
+        self.last_meow_at[idx] = Some(now);
         let id = self.pick_next_meow_id();
         self.play_once(id, ch.voice_rate(), 0.08, gain, false, false, false);
     }
 
-    pub fn on_stretch_yawn(&mut self, ch: CharacterId) {
+    pub fn on_stretch_yawn_slot(&mut self, slot: usize, ch: CharacterId) {
+        let idx = slot.min(2);
         let now = Instant::now();
-        if let Some(prev) = self.last_meow_at {
+        if let Some(prev) = self.last_meow_at[idx] {
             if now.duration_since(prev).as_secs_f64() < 0.35 {
                 return;
             }
         }
-        self.last_meow_at = Some(now);
+        self.last_meow_at[idx] = Some(now);
         self.play_once(SoundId::Yawn, ch.voice_rate(), 0.06, 0.56, false, true, false);
     }
 
@@ -458,27 +488,32 @@ impl SoundEngine {
         if state == "spinFall" {
             self.play_once(SoundId::Fall, 1.0, 0.0, 0.46, true, false, false);
         } else if prev == "spinFall" {
-            if let Ok(mut m) = self.mixer.lock() {
+            if let Ok(mut m) = self.mixer.0.lock() {
                 m.voices.retain(|v| !v.is_fall_voice);
-            }
-        }
-        if prev == "idleStretch" && state != "idleStretch" {
-            if let Ok(mut m) = self.mixer.lock() {
-                m.voices.retain(|v| !v.is_yawn_voice);
-            }
-        }
-        if prev == "idleScratch" && state != "idleScratch" {
-            if let Ok(mut m) = self.mixer.lock() {
-                m.voices.retain(|v| !v.is_scratch_voice);
             }
         }
     }
 
-    pub fn on_frame(&self, state: &str, ch: CharacterId) {
-        let vr = ch.voice_rate();
+    pub fn sync_active_voice_gates(
+        &self,
+        any_stretching: bool,
+        any_scratching: bool,
+        purring_char: Option<CharacterId>,
+    ) {
+        if !any_stretching || !any_scratching {
+            if let Ok(mut m) = self.mixer.0.lock() {
+                if !any_stretching {
+                    m.voices.retain(|v| !v.is_yawn_voice);
+                }
+                if !any_scratching {
+                    m.voices.retain(|v| !v.is_scratch_voice);
+                }
+            }
+        }
+        let vr = purring_char.map(|c| c.voice_rate()).unwrap_or(1.0);
         self.set_loop(
             SoundId::Purr,
-            state == "gentleSpin" || state == "buttWiggle" || state == "bellyFlutter",
+            purring_char.is_some(),
             vr,
             0.72,
             0.35,
@@ -486,14 +521,30 @@ impl SoundEngine {
         );
     }
 
+    #[allow(dead_code)]
     pub fn decoded_clip_count(&self) -> usize {
-        self.clips.iter().filter(|c| c.is_some()).count()
+        const ALL: [SoundId; SOUND_COUNT] = [
+            SoundId::Meow1,
+            SoundId::Meow2,
+            SoundId::Meow3,
+            SoundId::Meow4,
+            SoundId::Yawn,
+            SoundId::Pat,
+            SoundId::Pats,
+            SoundId::Rub,
+            SoundId::Drop,
+            SoundId::Fall,
+            SoundId::Purr,
+            SoundId::Scratch,
+        ];
+        ALL.iter().filter(|&&id| self.clips.get(id).is_some()).count()
     }
 }
 
 impl Drop for SoundEngine {
     fn drop(&mut self) {
         self.stop_flag.store(true, Ordering::Relaxed);
+        self.mixer.1.notify_all();
         if let Some(h) = self.worker.take() {
             let _ = h.join();
         }
@@ -501,8 +552,8 @@ impl Drop for SoundEngine {
 }
 
 fn run_waveout_loop(
-    clips: Arc<[Option<DecodedClip>; SOUND_COUNT]>,
-    mixer: Arc<Mutex<MixerState>>,
+    clips: Arc<ClipBank>,
+    mixer: Arc<(Mutex<MixerState>, Condvar)>,
     enabled: Arc<AtomicBool>,
     master_vol_bits: Arc<AtomicU32>,
     stop: Arc<AtomicBool>,
@@ -516,130 +567,171 @@ fn run_waveout_loop(
         w_bits_per_sample: 16,
         cb_size: 0,
     };
-    let mut hwo: *mut c_void = null_mut();
-    // SAFETY: `wfx` is a valid stack PCM `WAVEFORMATEX`, callback is 0, `hwo` owned by audio thread.
-    let rc = unsafe { waveOutOpen(&mut hwo, WAVE_MAPPER_ID, &wfx, 0, 0, 0) };
-    if rc != 0 || hwo.is_null() {
-        return;
-    }
-
     let hdr_size = std::mem::size_of::<WaveHdr>() as u32;
     let mut pcm_buffers: Vec<Box<[i16; BLOCK_FRAMES * 2]>> = (0..NUM_BUFFERS)
         .map(|_| Box::new([0i16; BLOCK_FRAMES * 2]))
         .collect();
-    let mut headers: Vec<WaveHdr> = pcm_buffers
-        .iter_mut()
-        .map(|buf| WaveHdr {
-            lp_data: buf.as_mut_ptr() as *mut u8,
-            dw_buffer_length: (BLOCK_FRAMES * 4) as u32,
-            dw_bytes_recorded: 0,
-            dw_user: 0,
-            dw_flags: 0,
-            dw_loops: 0,
-            lp_next: null_mut(),
-            reserved: 0,
-        })
-        .collect();
+    let mut mix_f32 = [0.0_f32; BLOCK_FRAMES];
 
-    for hdr in &mut headers {
-        // SAFETY: Each header points to a pinned `Box<[i16; BLOCK_FRAMES * 2]>` outliving unprepare.
-        unsafe {
-            if waveOutPrepareHeader(hwo, hdr as *mut WaveHdr, hdr_size) == 0 {
-                let _ = waveOutWrite(hwo, hdr as *mut WaveHdr, hdr_size);
+    while !stop.load(Ordering::Relaxed) {
+        // Park thread completely on `Condvar` while silent or muted (0 wakeups/sec, 0% CPU!).
+        {
+            let Ok(guard) = mixer.0.lock() else {
+                break;
+            };
+            let _guard = mixer.1.wait_while(guard, |st| {
+                !stop.load(Ordering::Relaxed)
+                    && (st.voices.is_empty() || !enabled.load(Ordering::Relaxed))
+            });
+            if stop.load(Ordering::Relaxed) {
+                break;
             }
         }
-    }
 
-    let mut mix_f32 = [0.0_f32; BLOCK_FRAMES];
-    while !stop.load(Ordering::Relaxed) {
-        let mut wrote_any = false;
-        for idx in 0..NUM_BUFFERS {
-            let flags = headers[idx].dw_flags;
-            if (flags & WHDR_DONE) == 0 {
-                continue;
+        // Lazily open `waveOut` only when a sound actually needs playback!
+        let mut hwo: *mut c_void = null_mut();
+        // SAFETY: `wfx` is a valid stack PCM `WAVEFORMATEX`, callback is 0, `hwo` owned by audio thread.
+        let rc = unsafe { waveOutOpen(&mut hwo, WAVE_MAPPER_ID, &wfx, 0, 0, 0) };
+        if rc != 0 || hwo.is_null() {
+            thread::sleep(Duration::from_millis(250));
+            continue;
+        }
+
+        let mut headers: Vec<WaveHdr> = pcm_buffers
+            .iter_mut()
+            .map(|buf| WaveHdr {
+                lp_data: buf.as_mut_ptr() as *mut u8,
+                dw_buffer_length: (BLOCK_FRAMES * 4) as u32,
+                dw_bytes_recorded: 0,
+                dw_user: 0,
+                dw_flags: 0,
+                dw_loops: 0,
+                lp_next: null_mut(),
+                reserved: 0,
+            })
+            .collect();
+
+        for hdr in &mut headers {
+            // SAFETY: Each header points to a pinned `Box<[i16; BLOCK_FRAMES * 2]>` outliving unprepare.
+            unsafe {
+                let _ = waveOutPrepareHeader(hwo, hdr as *mut WaveHdr, hdr_size);
             }
-            wrote_any = true;
-            mix_f32.fill(0.0);
-            let master = if enabled.load(Ordering::Relaxed) {
-                f32::from_bits(master_vol_bits.load(Ordering::Relaxed))
-            } else {
-                0.0
-            };
+        }
 
-            if master > 0.0001 {
-                if let Ok(mut st) = mixer.lock() {
-                    st.voices.retain_mut(|v| {
-                        let Some(clip) = clips[v.sound as usize].as_ref() else {
-                            return false;
-                        };
-                        let data = &clip.samples;
-                        let len = data.len();
-                        if len < 2 {
-                            return false;
+        let mut submitted = [false; NUM_BUFFERS];
+        let mut silent_blocks: u32 = 0;
+
+        while !stop.load(Ordering::Relaxed) {
+            let mut wrote_any = false;
+            for idx in 0..NUM_BUFFERS {
+                if (headers[idx].dw_flags & WHDR_PREPARED) == 0 {
+                    continue;
+                }
+                if submitted[idx] && (headers[idx].dw_flags & WHDR_DONE) == 0 {
+                    continue;
+                }
+                wrote_any = true;
+                mix_f32.fill(0.0);
+                let master = if enabled.load(Ordering::Relaxed) {
+                    f32::from_bits(master_vol_bits.load(Ordering::Relaxed))
+                } else {
+                    0.0
+                };
+
+                let mut mixed_voice = false;
+                if master > 0.0001 {
+                    if let Ok(mut st) = mixer.0.lock() {
+                        if !st.voices.is_empty() {
+                            mixed_voice = true;
                         }
-                        for out_s in &mut mix_f32 {
-                            if let Some(rem) = v.stop_after_samples.as_mut() {
-                                if *rem == 0 {
-                                    return false;
-                                }
-                                *rem -= 1;
-                            }
-                            if let Some(mul) = v.exp_decay_mul {
-                                v.gain *= mul;
-                            } else if v.fade_rate_per_sample > 0.0 && v.gain < v.target_gain {
-                                v.gain = (v.gain + v.fade_rate_per_sample).min(v.target_gain);
-                            }
-                            let i0 = v.pos.floor() as usize;
-                            if i0 + 1 >= len {
-                                if let Some((l0, l1)) = v.loop_range {
-                                    v.pos = l0 + (v.pos - l0).rem_euclid((l1 - l0).max(1.0));
-                                } else {
-                                    return false;
-                                }
-                            }
-                            let idx0 = (v.pos.floor() as usize).min(len - 2);
-                            let frac = (v.pos - idx0 as f64) as f32;
-                            let sample = data[idx0] + (data[idx0 + 1] - data[idx0]) * frac;
-                            *out_s += sample * v.gain * master;
-                            v.pos += v.step;
-                            if let Some((l0, l1)) = v.loop_range {
-                                if v.pos >= l1 {
-                                    v.pos = l0 + (v.pos - l1).rem_euclid((l1 - l0).max(1.0));
-                                }
-                            } else if v.pos >= (len - 1) as f64 {
+                        let inv_i16 = (1.0_f32 / 32768.0_f32) * master;
+                        st.voices.retain_mut(|v| {
+                            let Some(clip) = clips.get(v.sound) else {
+                                return false;
+                            };
+                            let data = &clip.samples;
+                            let len = data.len();
+                            if len < 2 {
                                 return false;
                             }
-                        }
-                        true
-                    });
+                            for out_s in &mut mix_f32 {
+                                if let Some(rem) = v.stop_after_samples.as_mut() {
+                                    if *rem == 0 {
+                                        return false;
+                                    }
+                                    *rem -= 1;
+                                }
+                                if let Some(mul) = v.exp_decay_mul {
+                                    v.gain *= mul;
+                                } else if v.fade_rate_per_sample > 0.0 && v.gain < v.target_gain {
+                                    v.gain = (v.gain + v.fade_rate_per_sample).min(v.target_gain);
+                                }
+                                let i0 = v.pos.floor() as usize;
+                                if i0 + 1 >= len {
+                                    if let Some((l0, l1)) = v.loop_range {
+                                        v.pos = l0 + (v.pos - l0).rem_euclid((l1 - l0).max(1.0));
+                                    } else {
+                                        return false;
+                                    }
+                                }
+                                let idx0 = (v.pos.floor() as usize).min(len - 2);
+                                let frac = (v.pos - idx0 as f64) as f32;
+                                let s0 = data[idx0] as f32;
+                                let s1 = data[idx0 + 1] as f32;
+                                let sample = s0 + (s1 - s0) * frac;
+                                *out_s += sample * v.gain * inv_i16;
+                                v.pos += v.step;
+                                if let Some((l0, l1)) = v.loop_range {
+                                    if v.pos >= l1 {
+                                        v.pos = l0 + (v.pos - l1).rem_euclid((l1 - l0).max(1.0));
+                                    }
+                                } else if v.pos >= (len - 1) as f64 {
+                                    return false;
+                                }
+                            }
+                            true
+                        });
+                    }
+                }
+
+                if mixed_voice {
+                    silent_blocks = 0;
+                } else {
+                    silent_blocks = silent_blocks.saturating_add(1);
+                }
+
+                let dst = &mut pcm_buffers[idx];
+                for (i, &s) in mix_f32.iter().enumerate() {
+                    let q = (s.clamp(-1.0, 1.0) * 32760.0) as i16;
+                    dst[i * 2] = q;
+                    dst[i * 2 + 1] = q;
+                }
+                // SAFETY: Buffer `idx` is prepared and not currently owned by the audio driver.
+                unsafe {
+                    let _ = waveOutWrite(hwo, &mut headers[idx] as *mut WaveHdr, hdr_size);
+                }
+                submitted[idx] = true;
+            }
+
+            if silent_blocks >= IDLE_CLOSE_BLOCKS {
+                break;
+            }
+            if !wrote_any {
+                thread::sleep(Duration::from_millis(5));
+            }
+        }
+
+        // Cleanly close `waveOut` so `audiodg.exe` and CPU C-states drop to 0% idle!
+        // SAFETY: Halts playback and unprepares all headers before closing.
+        unsafe {
+            let _ = waveOutReset(hwo);
+            for hdr in &mut headers {
+                if (hdr.dw_flags & WHDR_PREPARED) != 0 {
+                    let _ = waveOutUnprepareHeader(hwo, hdr as *mut WaveHdr, hdr_size);
                 }
             }
-
-            let dst = &mut pcm_buffers[idx];
-            for (i, &s) in mix_f32.iter().enumerate() {
-                let q = (s.clamp(-1.0, 1.0) * 32760.0) as i16;
-                dst[i * 2] = q;
-                dst[i * 2 + 1] = q;
-            }
-            // SAFETY: Buffer `idx` has `WHDR_DONE` and remains prepared.
-            unsafe {
-                let _ = waveOutWrite(hwo, &mut headers[idx] as *mut WaveHdr, hdr_size);
-            }
+            let _ = waveOutClose(hwo);
         }
-        if !wrote_any {
-            thread::sleep(Duration::from_millis(3));
-        }
-    }
-
-    // SAFETY: Halts playback and unprepares all headers before closing.
-    unsafe {
-        let _ = waveOutReset(hwo);
-        for hdr in &mut headers {
-            if (hdr.dw_flags & WHDR_PREPARED) != 0 {
-                let _ = waveOutUnprepareHeader(hwo, hdr as *mut WaveHdr, hdr_size);
-            }
-        }
-        let _ = waveOutClose(hwo);
     }
 }
 

@@ -1,8 +1,96 @@
 use std::f64::consts::{FRAC_1_SQRT_2, PI, TAU};
+use std::sync::OnceLock;
 
 use crate::canvas::{Canvas2d, Rgba};
-use crate::character::{Accessory, CharacterId, CharacterProfile, EarKind, MouthStyle, OutlineStyle};
+use crate::character::{
+    Accessory, BellStyle, CharacterId, CharacterProfile, EarKind, MouthStyle, OutlineStyle,
+};
 use crate::pose::{EarPose, LimbPose, Pose, RootPose};
+
+const EYEBALL_IRIS_LZ: &[u8] =
+    include_bytes!(concat!(env!("OUT_DIR"), "/eyeball_iris.rgba.lz"));
+
+struct IrisTex {
+    w: usize,
+    h: usize,
+    /// Premultiplied RGBA bytes lazily decompressed once from `eyeball_iris.rgba.lz`.
+    data: Vec<u8>,
+}
+
+impl IrisTex {
+    fn get() -> Option<&'static Self> {
+        static CACHE: OnceLock<Option<IrisTex>> = OnceLock::new();
+        CACHE
+            .get_or_init(|| {
+                let raw = crate::lzss::decompress(EYEBALL_IRIS_LZ)?;
+                if raw.len() < 4 {
+                    return None;
+                }
+                let w = u16::from_le_bytes([raw[0], raw[1]]) as usize;
+                let h = u16::from_le_bytes([raw[2], raw[3]]) as usize;
+                if w == 0 || h == 0 || raw.len() != 4 + w * h * 4 {
+                    return None;
+                }
+                Some(IrisTex {
+                    w,
+                    h,
+                    data: raw[4..].to_vec(),
+                })
+            })
+            .as_ref()
+    }
+
+    #[inline]
+    fn sample_bilinear(&self, x: f64, y: f64) -> [f64; 4] {
+        let max_x = (self.w - 1) as f64;
+        let max_y = (self.h - 1) as f64;
+        let cx = x.clamp(0.0, max_x);
+        let cy = y.clamp(0.0, max_y);
+        let x0 = cx.floor() as usize;
+        let y0 = cy.floor() as usize;
+        let x1 = (x0 + 1).min(self.w - 1);
+        let y1 = (y0 + 1).min(self.h - 1);
+        let fx = cx - x0 as f64;
+        let fy = cy - y0 as f64;
+        let i00 = (y0 * self.w + x0) * 4;
+        let i10 = (y0 * self.w + x1) * 4;
+        let i01 = (y1 * self.w + x0) * 4;
+        let i11 = (y1 * self.w + x1) * 4;
+        let d = &self.data;
+        let mut out = [0.0; 4];
+        for c in 0..4 {
+            let a = d[i00 + c] as f64 + (d[i10 + c] as f64 - d[i00 + c] as f64) * fx;
+            let b = d[i01 + c] as f64 + (d[i11 + c] as f64 - d[i01 + c] as f64) * fx;
+            out[c] = a + (b - a) * fy;
+        }
+        out
+    }
+
+    /// 5-tap rotated-grid supersampled premultiplied RGBA lookup so the narrow vertical slit pupil
+    /// and crisp circular highlight stay sharp and flicker-free across all desktop scales (80%..160%).
+    #[inline]
+    fn sample_aa(&self, x: f64, y: f64, step: f64) -> [f64; 4] {
+        let o = step.clamp(0.30, 2.20);
+        let taps: [(f64, f64, f64); 5] = [
+            (0.0, 0.0, 2.0),
+            (-0.92 * o, -0.38 * o, 1.0),
+            (0.92 * o, 0.38 * o, 1.0),
+            (0.38 * o, -0.92 * o, 1.0),
+            (-0.38 * o, 0.92 * o, 1.0),
+        ];
+        let mut acc = [0.0; 4];
+        let mut ws = 0.0;
+        for (dx, dy, w) in taps {
+            let s = self.sample_bilinear(x + dx, y + dy);
+            for c in 0..4 {
+                acc[c] += s[c] * w;
+            }
+            ws += w;
+        }
+        let inv = 1.0 / ws;
+        [acc[0] * inv, acc[1] * inv, acc[2] * inv, acc[3] * inv]
+    }
+}
 
 pub const ELEV_DEG: f64 = 22.0;
 pub const ELEVATION: f64 = ELEV_DEG * PI / 180.0;
@@ -656,14 +744,24 @@ pub struct BipedRig {
     chains: Vec<Chain>,
     gw: usize,
     gh: usize,
+    last_gw: usize,
+    last_gh: usize,
     gx: f64,
     gy: f64,
     gs: f64,
     cap: usize,
     field: [Vec<f32>; 9],
+    part_dirty: [[usize; 4]; 9],
     sum: Vec<f32>,
     tmp: Vec<f32>,
     link: Vec<i32>,
+    trace_tmp: Vec<f64>,
+    rim_r: Vec<f64>,
+    rim_r_tmp: Vec<f64>,
+    rim_nx: Vec<f64>,
+    rim_ny: Vec<f64>,
+    aux_field: Vec<f32>,
+    aux_link: Vec<i32>,
 }
 
 impl Default for BipedRig {
@@ -704,14 +802,24 @@ impl BipedRig {
             chains: Vec::with_capacity(16),
             gw: 0,
             gh: 0,
+            last_gw: 0,
+            last_gh: 0,
             gx: 0.0,
             gy: 0.0,
             gs: 1.0,
             cap: 0,
             field: std::array::from_fn(|_| Vec::new()),
+            part_dirty: [[usize::MAX, usize::MAX, 0, 0]; 9],
             sum: Vec::new(),
             tmp: Vec::new(),
             link: Vec::new(),
+            trace_tmp: Vec::with_capacity(512),
+            rim_r: Vec::with_capacity(256),
+            rim_r_tmp: Vec::with_capacity(256),
+            rim_nx: Vec::with_capacity(256),
+            rim_ny: Vec::with_capacity(256),
+            aux_field: Vec::new(),
+            aux_link: Vec::new(),
         }
     }
 
@@ -1048,6 +1156,12 @@ impl BipedRig {
         let y1 = (((h_arr[NDIR / 4] + PAD - self.gy) / self.gs).ceil() as isize)
             .clamp(0, self.gh as isize - 1) as usize;
 
+        let pd = &mut self.part_dirty[part_idx];
+        pd[0] = pd[0].min(x0);
+        pd[1] = pd[1].min(y0);
+        pd[2] = pd[2].max(x1);
+        pd[3] = pd[3].max(y1);
+
         let (h0, h1, h2, h3, h4, h5, h6, h7) = (
             h_arr[0],
             h_arr[c8],
@@ -1182,6 +1296,7 @@ impl BipedRig {
     fn trace_buf(
         f: &[f32],
         link: &mut [i32],
+        smooth_tmp: &mut Vec<f64>,
         gw: usize,
         gh: usize,
         gx: f64,
@@ -1196,8 +1311,22 @@ impl BipedRig {
         if n == 0 {
             return out;
         }
-        link[..(n * 2)].fill(-1);
         let [x0, y0, x1, y1] = bbox.unwrap_or([0, 0, gw.saturating_sub(1), gh.saturating_sub(1)]);
+        if x1 <= x0 || y1 <= y0 {
+            return out;
+        }
+        let clear_x1 = (x1 + 1).min(gw - 1);
+        let clear_y1 = (y1 + 1).min(gh - 1);
+        if bbox.is_some() {
+            for y in y0..=clear_y1 {
+                let row = y * gw;
+                let s0 = (row + x0) * 2;
+                let s1 = (row + clear_x1 + 1) * 2;
+                link[s0..s1].fill(-1);
+            }
+        } else {
+            link[..(n * 2)].fill(-1);
+        }
         for y in y0..y1 {
             let row = y * gw;
             for q in (row + x0)..(row + x1) {
@@ -1237,45 +1366,49 @@ impl BipedRig {
                 }
             }
         }
-        let z = (n.min((y1 + 1) * gw)) * 2;
-        for s in (y0 * gw * 2)..z {
-            if link[s] < 0 {
-                continue;
-            }
-            let mut p = Vec::new();
-            let mut e = s as i32;
-            while e >= 0 && link[e as usize] >= 0 {
-                let eu = e as usize;
-                let q = eu >> 1;
-                let dn = (eu & 1) != 0;
-                let a = f[q];
-                let b = f[if dn { q + gw } else { q + 1 }];
-                let denom = b - a;
-                let t = if denom.abs() > 1e-12 {
-                    ((iso - a) / denom).clamp(0.0, 1.0) as f64
-                } else {
-                    0.5
-                };
-                let x = (q % gw) as f64;
-                let y = (q / gw) as f64;
-                p.push(gx + (x + if dn { 0.0 } else { t }) * gs);
-                p.push(gy + (y + if dn { t } else { 0.0 }) * gs);
-                let nx = link[eu];
-                link[eu] = -1;
-                e = nx;
-            }
-            if p.len() < 12 {
-                continue;
-            }
-            for _ in 0..passes {
-                let m = p.len();
-                let mut r = vec![0.0; m];
-                for i in 0..m {
-                    r[i] = (p[(i + m - 2) % m] + 2.0 * p[i] + p[(i + 2) % m]) * 0.25;
+        for y in y0..=clear_y1 {
+            let row = y * gw;
+            let s0 = (row + x0) * 2;
+            let s1 = (row + clear_x1 + 1) * 2;
+            for s in s0..s1 {
+                if link[s] < 0 {
+                    continue;
                 }
-                p = r;
+                let mut p = Vec::new();
+                let mut e = s as i32;
+                while e >= 0 && link[e as usize] >= 0 {
+                    let eu = e as usize;
+                    let q = eu >> 1;
+                    let dn = (eu & 1) != 0;
+                    let a = f[q];
+                    let b = f[if dn { q + gw } else { q + 1 }];
+                    let denom = b - a;
+                    let t = if denom.abs() > 1e-12 {
+                        ((iso - a) / denom).clamp(0.0, 1.0) as f64
+                    } else {
+                        0.5
+                    };
+                    let x = (q % gw) as f64;
+                    let y = (q / gw) as f64;
+                    p.push(gx + (x + if dn { 0.0 } else { t }) * gs);
+                    p.push(gy + (y + if dn { t } else { 0.0 }) * gs);
+                    let nx = link[eu];
+                    link[eu] = -1;
+                    e = nx;
+                }
+                if p.len() < 12 {
+                    continue;
+                }
+                for _ in 0..passes {
+                    let m = p.len();
+                    smooth_tmp.resize(m, 0.0);
+                    for i in 0..m {
+                        smooth_tmp[i] = (p[(i + m - 2) % m] + 2.0 * p[i] + p[(i + 2) % m]) * 0.25;
+                    }
+                    p.copy_from_slice(&smooth_tmp[..m]);
+                }
+                out.push(p);
             }
-            out.push(p);
         }
         out
     }
@@ -1336,11 +1469,31 @@ impl BipedRig {
     fn skin(&mut self, px: f64, step: usize) {
         self.setup_grid(px);
         let n = self.gw * self.gh;
-        for p in 0..9 {
-            self.field[p][..n].fill(FAR_VAL);
+        let grid_changed = self.gw != self.last_gw || self.gh != self.last_gh;
+        if grid_changed {
+            for p in 0..9 {
+                self.field[p][..n].fill(FAR_VAL);
+                self.part_dirty[p] = [usize::MAX, usize::MAX, 0, 0];
+            }
+            self.last_gw = self.gw;
+            self.last_gh = self.gh;
+        } else {
+            for p in 0..9 {
+                let [x0, y0, x1, y1] = self.part_dirty[p];
+                if x0 <= x1 && y0 <= y1 {
+                    let y1c = y1.min(self.gh.saturating_sub(1));
+                    let x1c = x1.min(self.gw.saturating_sub(1));
+                    let pf = &mut self.field[p];
+                    for y in y0..=y1c {
+                        let row = y * self.gw;
+                        pf[(row + x0)..=(row + x1c)].fill(FAR_VAL);
+                    }
+                }
+                self.part_dirty[p] = [usize::MAX, usize::MAX, 0, 0];
+            }
         }
-        let chains = self.chains.clone();
-        for ch in &chains {
+        for ci in 0..self.chains.len() {
+            let ch = self.chains[ci];
             if ch.a == ch.b {
                 self.melt(ch.part, ch.a, ch.a, step, 0.0);
             } else {
@@ -1355,20 +1508,29 @@ impl BipedRig {
                 }
             }
         }
-        // Smooth union of all 9 part fields into `self.sum`
+        // Smooth union of all 9 part fields into `self.sum` restricted strictly to each part's dirty bbox!
         self.sum[..n].fill(FAR_VAL);
         let merge_k = [3.0_f32, 2.2, 2.2, 2.0, 2.0, 1.8, 1.8, 2.4, 2.4];
         for p in 0..9 {
+            let [x0, y0, x1, y1] = self.part_dirty[p];
+            if x0 > x1 || y0 > y1 {
+                continue;
+            }
             let k = merge_k[p];
+            let inv_k = if k > 0.0 { 1.0 / k } else { 0.0 };
+            let k_quarter = k * 0.25;
             let pf = &self.field[p];
-            for q in 0..n {
-                let a = self.sum[q];
-                let b = pf[q];
-                if k > 0.0 {
-                    let h = (k - (a - b).abs()).max(0.0) / k;
-                    self.sum[q] = a.min(b) - h * h * k * 0.25;
-                } else {
-                    self.sum[q] = a.min(b);
+            for y in y0..=y1 {
+                let row = y * self.gw;
+                for q in (row + x0)..=(row + x1) {
+                    let a = self.sum[q];
+                    let b = pf[q];
+                    if k > 0.0 {
+                        let h = (k - (a - b).abs()).max(0.0) * inv_k;
+                        self.sum[q] = a.min(b) - h * h * k_quarter;
+                    } else {
+                        self.sum[q] = a.min(b);
+                    }
                 }
             }
         }
@@ -1454,8 +1616,8 @@ impl BipedRig {
     fn draw_rims(&mut self, ctx: &mut Canvas2d, px: f64, prof: &CharacterProfile) {
         let rim_col = Rgba::from_hex(prof.rim_hex);
         let base = (1.0 / px).max(1.15) * if prof.is_light { 1.25 } else { 1.45 };
-        let chains = self.chains.clone();
-        for ch in &chains {
+        for ci in 0..self.chains.len() {
+            let ch = self.chains[ci];
             if ch.rim == 0 {
                 continue;
             }
@@ -1493,6 +1655,7 @@ impl BipedRig {
             let loops = Self::trace_buf(
                 &self.field[ch.part],
                 &mut self.link,
+                &mut self.trace_tmp,
                 self.gw,
                 self.gh,
                 self.gx,
@@ -1507,9 +1670,12 @@ impl BipedRig {
                 if m < 4 {
                     continue;
                 }
-                let mut r = vec![0.0_f64; m];
-                let mut nx = vec![0.0_f64; m];
-                let mut ny = vec![0.0_f64; m];
+                self.rim_r.clear();
+                self.rim_r.resize(m, 0.0);
+                self.rim_nx.clear();
+                self.rim_nx.resize(m, 0.0);
+                self.rim_ny.clear();
+                self.rim_ny.resize(m, 0.0);
                 let mut any = false;
                 for i in 0..m {
                     let a = (i + m - 2) % m;
@@ -1517,8 +1683,10 @@ impl BipedRig {
                     let dx = p[b * 2] - p[a * 2];
                     let dy = p[b * 2 + 1] - p[a * 2 + 1];
                     let l = dx.hypot(dy).max(1e-9);
-                    nx[i] = dy / l;
-                    ny[i] = -dx / l;
+                    let nxi = dy / l;
+                    let nyi = -dx / l;
+                    self.rim_nx[i] = nxi;
+                    self.rim_ny[i] = nyi;
                     let u = p[i * 2];
                     let v = p[i * 2 + 1];
                     let mut w = 0.0;
@@ -1528,7 +1696,13 @@ impl BipedRig {
                         let y = v - self.cv[k];
                         let z = x.hypot(y) - self.rad[k];
                         if z <= 10.0 {
-                            let g = if z > 0.0 { (-z / 1.5).exp() } else { 1.0 };
+                            let g = if z > 0.0 {
+                                let t = 1.0 + (z / 1.5) * 0.25;
+                                let t2 = t * t;
+                                1.0 / (t2 * t2)
+                            } else {
+                                1.0
+                            };
                             w += g * (self.cw[k] + self.gu[k] * x + self.gv[k] * y);
                             ws += g;
                         }
@@ -1545,13 +1719,13 @@ impl BipedRig {
                             .depth_at(u, v, non_ear)
                             .max(self.depth_mid_at(u, v, !ear_mask));
                         let oi = self
-                            .depth_at(u - nx[i] * 0.8, v - ny[i] * 0.8, non_ear)
-                            .max(self.depth_mid_at(u - nx[i] * 0.8, v - ny[i] * 0.8, !ear_mask));
+                            .depth_at(u - nxi * 0.8, v - nyi * 0.8, non_ear)
+                            .max(self.depth_mid_at(u - nxi * 0.8, v - nyi * 0.8, !ear_mask));
                         let oi2 = self
-                            .depth_at(u - nx[i] * (base * 0.9), v - ny[i] * (base * 0.9), non_ear)
+                            .depth_at(u - nxi * (base * 0.9), v - nyi * (base * 0.9), non_ear)
                             .max(self.depth_mid_at(
-                                u - nx[i] * (base * 0.9),
-                                v - ny[i] * (base * 0.9),
+                                u - nxi * (base * 0.9),
+                                v - nyi * (base * 0.9),
                                 !ear_mask,
                             ));
                         (oh, oi, oi2)
@@ -1561,21 +1735,21 @@ impl BipedRig {
                             .depth_at(u, v, non_arm)
                             .max(self.depth_mid_at(u, v, !arm_mask));
                         let oi = self
-                            .depth_at(u - nx[i] * 0.8, v - ny[i] * 0.8, non_arm)
-                            .max(self.depth_mid_at(u - nx[i] * 0.8, v - ny[i] * 0.8, !arm_mask));
+                            .depth_at(u - nxi * 0.8, v - nyi * 0.8, non_arm)
+                            .max(self.depth_mid_at(u - nxi * 0.8, v - nyi * 0.8, !arm_mask));
                         let oi2 = self
-                            .depth_at(u - nx[i] * (base * 0.9), v - ny[i] * (base * 0.9), non_arm)
+                            .depth_at(u - nxi * (base * 0.9), v - nyi * (base * 0.9), non_arm)
                             .max(self.depth_mid_at(
-                                u - nx[i] * (base * 0.9),
-                                v - ny[i] * (base * 0.9),
+                                u - nxi * (base * 0.9),
+                                v - nyi * (base * 0.9),
                                 !arm_mask,
                             ));
                         (oh, oi, oi2)
                     } else {
                         let oh = self.depth_at(u, v, me);
-                        let oi = self.depth_at(u - nx[i] * 0.8, v - ny[i] * 0.8, me);
+                        let oi = self.depth_at(u - nxi * 0.8, v - nyi * 0.8, me);
                         let oi2 = if ch.rim == 3 {
-                            self.depth_at(u - nx[i] * (base * 0.9), v - ny[i] * (base * 0.9), me)
+                            self.depth_at(u - nxi * (base * 0.9), v - nyi * (base * 0.9), me)
                         } else {
                             -1e9
                         };
@@ -1584,8 +1758,8 @@ impl BipedRig {
                     if occ_here > w + occ_tol || occ_in > w + occ_tol || occ_in2 > w + occ_tol {
                         continue;
                     }
-                    let ux = u + nx[i] * 0.6;
-                    let vy = v + ny[i] * 0.6;
+                    let ux = u + nxi * 0.6;
+                    let vy = v + nyi * 0.6;
                     let d = if skip == !0u32 {
                         -1e9
                     } else {
@@ -1626,8 +1800,9 @@ impl BipedRig {
                         }
                     }
                     if best_rim > 0.0 {
-                        r[i] = best_rim * smooth(deep, 0.45, 1.9);
-                        if r[i] > 0.0 {
+                        let rv = best_rim * smooth(deep, 0.45, 1.9);
+                        self.rim_r[i] = rv;
+                        if rv > 0.0 {
                             any = true;
                         }
                     }
@@ -1635,26 +1810,29 @@ impl BipedRig {
                 if !any {
                     continue;
                 }
+                self.rim_r_tmp.resize(m, 0.0);
                 for _ in 0..2 {
-                    let mut o = vec![0.0; m];
                     for i in 0..m {
-                        o[i] = (r[(i + m - 1) % m] + r[i] * 2.0 + r[(i + 1) % m]) * 0.25;
+                        self.rim_r_tmp[i] = (self.rim_r[(i + m - 1) % m]
+                            + self.rim_r[i] * 2.0
+                            + self.rim_r[(i + 1) % m])
+                            * 0.25;
                     }
-                    r = o;
+                    self.rim_r[..m].copy_from_slice(&self.rim_r_tmp[..m]);
                 }
                 let mut i = 0;
                 while i < m {
-                    if r[i] <= 0.04 {
+                    if self.rim_r[i] <= 0.04 {
                         i += 1;
                         continue;
                     }
                     let mut e = i;
                     let mut len_acc = 0.0;
                     let mut top = 0.0_f64;
-                    while e < m && r[e] > 0.04 {
+                    while e < m && self.rim_r[e] > 0.04 {
                         let b = (e + 1) % m;
                         len_acc += (p[b * 2] - p[e * 2]).hypot(p[b * 2 + 1] - p[e * 2 + 1]);
-                        top = top.max(r[e]);
+                        top = top.max(self.rim_r[e]);
                         e += 1;
                     }
                     if len_acc > 3.8 && top > 0.20 {
@@ -1666,8 +1844,11 @@ impl BipedRig {
                             }
                         }
                         for k in (i..e).rev() {
-                            let q = r[k] * base;
-                            ctx.line_to(p[k * 2] - nx[k] * q, p[k * 2 + 1] - ny[k] * q);
+                            let q = self.rim_r[k] * base;
+                            ctx.line_to(
+                                p[k * 2] - self.rim_nx[k] * q,
+                                p[k * 2 + 1] - self.rim_ny[k] * q,
+                            );
                         }
                         ctx.close_path();
                     }
@@ -1770,6 +1951,19 @@ impl BipedRig {
         ctx.restore();
     }
 
+    /// Shared 3D collar coordinate basis `(center, col_x, neck_up, col_z)` anchored at the neck.
+    #[inline]
+    fn collar_frame(sk: &Skeleton) -> (Vec3, Vec3, Vec3, Vec3) {
+        let center = lerp_v(sk.chest, sk.neck, 0.28);
+        let neck_up = nrm(sub(sk.head, sk.chest), sk.torso_axes.y);
+        let col_x = nrm(
+            add(sk.torso_axes.x, neck_up, -dot(sk.torso_axes.x, neck_up)),
+            sk.torso_axes.x,
+        );
+        let col_z = nrm(cross(col_x, neck_up), sk.torso_axes.z);
+        (center, col_x, neck_up, col_z)
+    }
+
     /// Renders a clean, snug 3D neck collar band clipped strictly inside `fur_loops`,
     /// with pixel-exact 3D Z-buffer occlusion against tail, ears, arms, legs, and head
     /// (zero round-cap bleed onto Doknyang's tail or Gaetteok's floppy ears!).
@@ -1780,14 +1974,8 @@ impl BipedRig {
         prof: &CharacterProfile,
         fur_loops: &[Vec<f64>],
     ) {
-        let center = lerp_v(sk.chest, sk.neck, 0.28);
+        let (center, col_x, _neck_up, col_z) = Self::collar_frame(sk);
         let center_d = project(center).depth;
-        let neck_up = nrm(sub(sk.head, sk.chest), sk.torso_axes.y);
-        let col_x = nrm(
-            add(sk.torso_axes.x, neck_up, -dot(sk.torso_axes.x, neck_up)),
-            sk.torso_axes.x,
-        );
-        let col_z = nrm(cross(col_x, neck_up), sk.torso_axes.z);
         let rx = 9.8;
         let rz = 9.4;
         const N: usize = 48;
@@ -1956,12 +2144,293 @@ impl BipedRig {
         }
     }
 
+    /// Renders a small lustrous 3D metallic collar bell (Gold for Doknyang, Silver for Gaetteok Blue)
+    /// with a tiny top clasp ring, 3D-oriented equatorial groove + front keyhole/slit, and pixel-exact
+    /// 3D Z-buffer occlusion (cleanly tucked behind torso/head/arms/tail in back or crouched views,
+    /// popping out cleanly in side views!).
+    fn draw_collar_bell(
+        &self,
+        ctx: &mut Canvas2d,
+        sk: &Skeleton,
+        prof: &CharacterProfile,
+        sticker_col: Option<Rgba>,
+        outline_only: bool,
+    ) {
+        if prof.collar_bell == BellStyle::None {
+            return;
+        }
+        let is_silver = prof.collar_bell == BellStyle::Silver;
+        let (center, col_x, neck_up, col_z) = Self::collar_frame(sk);
+        let rz = 9.4;
+        let r_bell = 3.05;
+        let r_clasp = 1.12;
+        let bell_c = add(add(center, col_z, rz + 1.85), neck_up, -3.30);
+        let clasp_c = add(add(center, col_z, rz + 1.15), neck_up, -0.35);
+        let q_bell = project(bell_c);
+        let q_clasp = project(clasp_c);
+
+        if outline_only {
+            let Some(sc) = sticker_col else {
+                return;
+            };
+            // Only emit sticker outline when the bell is visible from the camera (never phantom-bulging in back views)
+            let q_front = project(add(bell_c, col_z, r_bell * 0.85));
+            let occ_c = self.depth_at(q_bell.x, q_bell.y, 0);
+            let occ_f = self.depth_at(q_front.x, q_front.y, 0);
+            let vis_c = occ_c < -1e8 || q_bell.depth + r_bell >= occ_c - 0.4;
+            let vis_f = occ_f < -1e8 || q_front.depth + r_bell * 0.3 >= occ_f - 0.4;
+            if vis_c || vis_f {
+                ctx.save();
+                ctx.set_fill_style(sc);
+                ctx.begin_path();
+                ctx.arc(q_bell.x, q_bell.y, r_bell + OUTLINE, 0.0, TAU);
+                ctx.fill();
+                ctx.restore();
+            }
+            return;
+        }
+
+        let [sx, ky, kx, sy, tx, ty] = ctx.current_transform();
+        let det = sx * sy - kx * ky;
+        if det.abs() <= 1e-8 {
+            return;
+        }
+        let inv_det = 1.0 / det;
+        let px_scale = sx.hypot(ky).max(0.1);
+        let aa_rig = (0.72 / px_scale).clamp(0.14, 0.85);
+
+        let u_min = (q_bell.x - r_bell).min(q_clasp.x - r_clasp) - 1.2;
+        let u_max = (q_bell.x + r_bell).max(q_clasp.x + r_clasp) + 1.2;
+        let v_min = (q_bell.y - r_bell).min(q_clasp.y - r_clasp) - 1.2;
+        let v_max = (q_bell.y + r_bell).max(q_clasp.y + r_clasp) + 1.2;
+        let corners = [
+            (u_min, v_min),
+            (u_max, v_min),
+            (u_max, v_max),
+            (u_min, v_max),
+        ];
+        let mut px_min = f64::INFINITY;
+        let mut py_min = f64::INFINITY;
+        let mut px_max = f64::NEG_INFINITY;
+        let mut py_max = f64::NEG_INFINITY;
+        for (cu, cv) in corners {
+            let px = sx * cu + kx * cv + tx;
+            let py = ky * cu + sy * cv + ty;
+            px_min = px_min.min(px);
+            py_min = py_min.min(py);
+            px_max = px_max.max(px);
+            py_max = py_max.max(py);
+        }
+        let pw = ctx.width() as usize;
+        let ph = ctx.height() as usize;
+        let x0 = (px_min.floor() as isize).clamp(0, pw as isize) as usize;
+        let y0 = (py_min.floor() as isize).clamp(0, ph as isize) as usize;
+        let x1 = (px_max.ceil() as isize).clamp(0, pw as isize) as usize;
+        let y1 = (py_max.ceil() as isize).clamp(0, ph as isize) as usize;
+        if x0 >= x1 || y0 >= y1 {
+            return;
+        }
+
+        let (se_v, ce_v) = ELEVATION.sin_cos();
+        // Matching upper-front-left studio key light & metallic half-vector
+        let lx = -0.34_f64;
+        let ly = 0.56_f64;
+        let lz = 0.755_f64;
+        let hx = -0.185_f64;
+        let hy = 0.305_f64;
+        let hz = 0.934_f64;
+        let g_alpha = ctx.global_alpha();
+        let data = ctx.pixmap.data_mut();
+
+        let shade_bell = |snx: f64, sny: f64, snz: f64, is_bell: bool| -> (f64, f64, f64) {
+            let ndl = snx * lx + sny * ly + snz * lz;
+            let wrap = (ndl * 0.56 + 0.44).clamp(0.0, 1.0);
+            let s = wrap.powf(0.88);
+            let ndh = (snx * hx + sny * hy + snz * hz).max(0.0);
+            let spec_broad = ndh.powf(7.5) * if is_silver { 0.38 } else { 0.34 };
+            let spec_sharp = ndh.powf(32.0) * if is_silver { 0.92 } else { 0.88 };
+            let bounce = (snx * 0.42 - sny * 0.74 + snz * 0.22)
+                .max(0.0)
+                .powf(2.0)
+                * (1.0 - snz).clamp(0.0, 1.0)
+                * 0.36;
+
+            let (mut r, mut g, mut b) = if is_silver {
+                // Cool lustrous metallic silver ramp: steel shadow -> bright silver -> icy chrome highlight
+                let (base_r, base_g, base_b) = if s < 0.55 {
+                    let k = s / 0.55;
+                    (
+                        mix(116.0, 198.0, k),
+                        mix(124.0, 206.0, k),
+                        mix(138.0, 218.0, k),
+                    )
+                } else {
+                    let k = (s - 0.55) / 0.45;
+                    (
+                        mix(198.0, 240.0, k),
+                        mix(206.0, 244.0, k),
+                        mix(218.0, 250.0, k),
+                    )
+                };
+                (
+                    base_r + spec_broad * 90.0 + spec_sharp * 220.0 + bounce * 52.0,
+                    base_g + spec_broad * 94.0 + spec_sharp * 222.0 + bounce * 64.0,
+                    base_b + spec_broad * 102.0 + spec_sharp * 228.0 + bounce * 82.0,
+                )
+            } else {
+                // Rich warm metallic gold ramp: deep bronze -> gleaming classic gold -> sunlit champagne highlight
+                let (base_r, base_g, base_b) = if s < 0.55 {
+                    let k = s / 0.55;
+                    (
+                        mix(154.0, 240.0, k),
+                        mix(98.0, 186.0, k),
+                        mix(16.0, 40.0, k),
+                    )
+                } else {
+                    let k = (s - 0.55) / 0.45;
+                    (
+                        mix(240.0, 255.0, k),
+                        mix(186.0, 224.0, k),
+                        mix(40.0, 94.0, k),
+                    )
+                };
+                (
+                    base_r + spec_broad * 95.0 + spec_sharp * 215.0 + bounce * 80.0,
+                    base_g + spec_broad * 86.0 + spec_sharp * 208.0 + bounce * 62.0,
+                    base_b + spec_broad * 52.0 + spec_sharp * 185.0 + bounce * 18.0,
+                )
+            };
+
+            if is_bell {
+                // Exact world-space normal projected onto bell's 3D collar frame `(col_x, neck_up, col_z)`
+                let dv = -sny;
+                let n_w = v3(snx, -dv * ce_v + snz * se_v, dv * se_v + snz * ce_v);
+                let bx = dot(n_w, col_x);
+                let by = dot(n_w, neck_up);
+                let bz = dot(n_w, col_z);
+
+                // Subtle 3D equatorial groove & raised catchlight lip around the bell's middle
+                let groove = 1.0 - smooth((by - 0.02).abs(), 0.03, 0.11);
+                let ridge = 1.0 - smooth((by - 0.13).abs(), 0.02, 0.09);
+                if is_silver {
+                    r = mix(r, 98.0, groove * 0.40) + ridge * 24.0;
+                    g = mix(g, 106.0, groove * 0.40) + ridge * 25.0;
+                    b = mix(b, 120.0, groove * 0.40) + ridge * 28.0;
+                } else {
+                    r = mix(r, 128.0, groove * 0.34) + ridge * 24.0;
+                    g = mix(g, 78.0, groove * 0.34) + ridge * 20.0;
+                    b = mix(b, 12.0, groove * 0.34) + ridge * 10.0;
+                }
+
+                // Classic front-lower cat/dog bell keyhole dot + horizontal sound slit (`—●—`)
+                if bz > 0.08 {
+                    let front_fade = smooth(bz, 0.08, 0.32);
+                    let d_hole = bx.hypot(by + 0.36);
+                    let hole_m = (1.0 - smooth(d_hole, 0.14, 0.23)) * front_fade;
+                    let d_slit = (bx.abs() - 0.44).max(0.0).hypot(by + 0.36);
+                    let slit_m = (1.0 - smooth(d_slit, 0.045, 0.11)) * front_fade;
+                    let dark_m = hole_m.max(slit_m);
+                    if dark_m > 0.002 {
+                        let (dr, dg, db) = if is_silver {
+                            (44.0, 50.0, 62.0)
+                        } else {
+                            (64.0, 36.0, 6.0)
+                        };
+                        r = mix(r, dr, dark_m * 0.92);
+                        g = mix(g, dg, dark_m * 0.92);
+                        b = mix(b, db, dark_m * 0.92);
+                    }
+                }
+            }
+
+            // Crisp metallic grazing contour so both Gold (on dark fur) and Silver (on bright cream fur) read clearly!
+            if is_silver {
+                let edge_dark = (1.0 - snz).powf(2.0) * 0.64;
+                r = mix(r, 80.0, edge_dark).clamp(0.0, 255.0);
+                g = mix(g, 88.0, edge_dark).clamp(0.0, 255.0);
+                b = mix(b, 104.0, edge_dark).clamp(0.0, 255.0);
+            } else {
+                let edge_dark = (1.0 - snz).powf(2.4) * 0.46;
+                r = mix(r, 98.0, edge_dark).clamp(0.0, 255.0);
+                g = mix(g, 58.0, edge_dark).clamp(0.0, 255.0);
+                b = mix(b, 8.0, edge_dark).clamp(0.0, 255.0);
+            }
+            (r, g, b)
+        };
+
+        for py in y0..y1 {
+            let pdy = py as f64 + 0.5 - ty;
+            let row_off = py * pw * 4;
+            for px in x0..x1 {
+                let pdx = px as f64 + 0.5 - tx;
+                let u = (sy * pdx - kx * pdy) * inv_det;
+                let v = (-ky * pdx + sx * pdy) * inv_det;
+
+                let db = (u - q_bell.x).hypot(v - q_bell.y) - r_bell;
+                let dc = (u - q_clasp.x).hypot(v - q_clasp.y) - r_clasp;
+                if db > aa_rig && dc > aa_rig {
+                    continue;
+                }
+
+                let occ = self.depth_at(u, v, 0);
+
+                // Composite tiny top clasp stud first (back), then main metallic bell sphere cleanly over it
+                let layers = [
+                    (dc, q_clasp, r_clasp, false),
+                    (db, q_bell, r_bell, true),
+                ];
+                let idx = row_off + px * 4;
+                for (dist_sdf, q_c, rad, is_bell) in layers {
+                    if dist_sdf > aa_rig {
+                        continue;
+                    }
+                    let cov = smooth(-dist_sdf, -aa_rig, aa_rig);
+                    if cov <= 0.002 {
+                        continue;
+                    }
+                    let mut du = (u - q_c.x) / rad;
+                    let mut dv = (v - q_c.y) / rad;
+                    let r2 = du * du + dv * dv;
+                    let dz = if r2 < 1.0 {
+                        (1.0 - r2).sqrt()
+                    } else {
+                        let inv = 1.0 / r2.sqrt().max(1e-6);
+                        du *= inv;
+                        dv *= inv;
+                        0.0
+                    };
+                    let surf_z = q_c.depth + dz * rad;
+                    let vis = if occ > surf_z + 0.12 {
+                        1.0 - smooth(occ - surf_z, 0.12, 1.15)
+                    } else {
+                        1.0
+                    };
+                    let a_f = (cov * vis * g_alpha).clamp(0.0, 1.0);
+                    if a_f <= 0.002 {
+                        continue;
+                    }
+                    let (r_c, g_c, b_c) = shade_bell(du, -dv, dz, is_bell);
+                    let inv = 1.0 - a_f;
+                    data[idx] =
+                        (r_c * a_f + data[idx] as f64 * inv).round().clamp(0.0, 255.0) as u8;
+                    data[idx + 1] =
+                        (g_c * a_f + data[idx + 1] as f64 * inv).round().clamp(0.0, 255.0) as u8;
+                    data[idx + 2] =
+                        (b_c * a_f + data[idx + 2] as f64 * inv).round().clamp(0.0, 255.0) as u8;
+                    data[idx + 3] = (a_f * 255.0 + data[idx + 3] as f64 * inv)
+                        .round()
+                        .clamp(0.0, 255.0) as u8;
+                }
+            }
+        }
+    }
+
     /// Renders adorable wide 3-lobed plush 3D clay/marshmallow chibi angel wings using 5 smooth
     /// tapered 3D capsules merged via polynomial smooth-union (`smin`), with analytical 3D normal
     /// studio clay shading and fur-core-gated per-pixel 3D Z-buffer occlusion (ONE silky-smooth
     /// solid 3D wing at every 360° angle — zero double-sheet look, zero sphere beading, zero tail bleed!).
     fn draw_wings(
-        &self,
+        &mut self,
         ctx: &mut Canvas2d,
         sk: &Skeleton,
         pose: &Pose,
@@ -2148,7 +2617,10 @@ impl BipedRig {
                     let h = (SMIN_K - (di - d).abs()).max(0.0) / SMIN_K;
                     d = di.min(d) - h * h * SMIN_K * 0.25;
                 }
-                let w = (-di.max(0.0) / 2.2).exp() * (-((dist / (rc + 3.0)).powi(2)) * 0.45).exp();
+                let arg = di.max(0.0) * (1.0 / 2.2) + (dist / (rc + 3.0)).powi(2) * 0.45;
+                let tx_w = 1.0 + arg * 0.25;
+                let tx2 = tx_w * tx_w;
+                let w = 1.0 / (tx2 * tx2);
                 ws += w;
                 depth_acc += w * cz;
                 r_acc += w * rc;
@@ -2178,19 +2650,21 @@ impl BipedRig {
                     let gy = wg.v_min - pad;
                     let gw = (((wg.u_max - wg.u_min + pad * 2.0) / gs).ceil() as usize + 2).max(4);
                     let gh = (((wg.v_max - wg.v_min + pad * 2.0) / gs).ceil() as usize + 2).max(4);
-                    let mut field = vec![0.0_f32; gw * gh];
+                    let n_aux = gw * gh;
+                    self.aux_field.resize(n_aux, 0.0);
                     for y in 0..gh {
                         let v = gy + y as f64 * gs;
                         let row = y * gw;
                         for x in 0..gw {
                             let u = gx + x as f64 * gs;
-                            field[row + x] = eval_sdf(&wg.caps, u, v) as f32;
+                            self.aux_field[row + x] = eval_sdf(&wg.caps, u, v) as f32;
                         }
                     }
-                    let mut link = vec![-1i32; gw * gh * 2];
+                    self.aux_link.resize(n_aux * 2, -1);
                     let loops = Self::trace_buf(
-                        &field,
-                        &mut link,
+                        &self.aux_field[..n_aux],
+                        &mut self.aux_link[..(n_aux * 2)],
+                        &mut self.trace_tmp,
                         gw,
                         gh,
                         gx,
@@ -2470,21 +2944,22 @@ impl BipedRig {
             ctx.set_global_alpha(al0 * vis);
 
             if diz > 0.3 {
-                // Swirling dizzy spiral eyes for Shake Hardly
+                // Crisp thinner counter-rotating dizzy spiral eyes for Shake Hardly (CatCursor-inspired)
                 let col = if prof.is_light {
                     Rgba::from_hex(0x231E1C)
                 } else {
-                    Rgba::from_hex(0xEDEFF6)
+                    Rgba::from_hex(prof.mouth_line_hex)
                 };
                 ctx.set_stroke_style(col);
-                ctx.set_line_width(1.65);
+                ctx.set_line_width(0.95);
+                let r_max = eye_r * 1.30;
                 ctx.begin_path();
                 let mut started = false;
-                for i in 0..=26 {
-                    let u = i as f64 / 26.0;
-                    let ang = u * TAU * 1.9 + e.phase * side;
-                    let rad = eye_r * 1.12 * u;
-                    let q = d_fn(ang.cos() * rad, ang.sin() * rad);
+                for i in 0..=44 {
+                    let u = i as f64 / 44.0;
+                    let ang = u * TAU * 1.75 - e.phase;
+                    let rad = r_max * (0.10 + 0.90 * u);
+                    let q = d_fn(ang.cos() * rad * side, ang.sin() * rad);
                     if q.ok {
                         if started {
                             ctx.line_to(q.u, q.v);
@@ -2815,8 +3290,65 @@ impl BipedRig {
         }
     }
 
+    /// Returns `(inside_fur, body_depth)` at rig point `(u, v)`.
+    /// Evaluates every body part whose melted SDF (`self.field[p]`) covers `(u, v)` so a foreground
+    /// part's smooth metaball fillet (e.g., an ear/arm/head edge in front of a far ear/head) can
+    /// NEVER fall through to a farther part behind it!
+    fn body_occlusion_at(&self, u: f64, v: f64) -> (f64, f64) {
+        let fx = (u - self.gx) / self.gs;
+        let fy = (v - self.gy) / self.gs;
+        if fx < 0.0
+            || fy < 0.0
+            || fx >= (self.gw.saturating_sub(1)) as f64
+            || fy >= (self.gh.saturating_sub(1)) as f64
+        {
+            return (0.0, -1e9);
+        }
+        let ix = fx as usize;
+        let iy = fy as usize;
+        let tx_f = fx - ix as f64;
+        let ty_f = fy - iy as f64;
+        let q = iy * self.gw + ix;
+        let sample = |buf: &[f32]| -> f64 {
+            let s00 = buf[q] as f64;
+            let s10 = buf[q + 1] as f64;
+            let s01 = buf[q + self.gw] as f64;
+            let s11 = buf[q + self.gw + 1] as f64;
+            mix(mix(s00, s10, tx_f), mix(s01, s11, tx_f), ty_f)
+        };
+        let body_sdf = sample(&self.sum);
+        let inside_fur = smooth(-body_sdf, -0.55, 0.05);
+        if inside_fur <= 0.002 {
+            return (0.0, -1e9);
+        }
+        let mut occ = self.depth_at(u, v, 0);
+        let mut active_parts = 0u32;
+        for p in 0..9 {
+            if sample(&self.field[p]) <= 0.55 {
+                active_parts |= 1u32 << p;
+            }
+        }
+        if active_parts != 0 {
+            for i in 0..self.n {
+                if (active_parts & (1u32 << self.part[i])) == 0 {
+                    continue;
+                }
+                let x = u - self.cu[i];
+                let y = v - self.cv[i];
+                let lim = self.rad[i] + 2.6;
+                if x * x + y * y <= lim * lim {
+                    let ww = self.cw[i] + self.gu[i] * x + self.gv[i] * y;
+                    if ww > occ {
+                        occ = ww;
+                    }
+                }
+            }
+        }
+        (inside_fur, occ)
+    }
+
     fn draw_accessory(
-        &self,
+        &mut self,
         ctx: &mut Canvas2d,
         sk: &Skeleton,
         prof: &CharacterProfile,
@@ -2853,52 +3385,615 @@ impl BipedRig {
                     ctx.restore();
                     return;
                 }
-                let b = project(hp(0.0, 0.0, 0.0));
-                let m = project(add(hp(0.5, 6.5, 0.0), sway_w, 0.5));
-                let t = project(add(hp(1.0, 12.0, 0.0), sway_w, 0.9));
-                let l_tip = project(add(hp(-8.0, 14.5, 0.5), sway_w, 1.0));
-                let r_tip = project(add(hp(9.5, 13.8, -0.5), sway_w, 1.0));
+                // True 3D volumetric LeafSprout: 5-segment curved 3D stem + two 3-capsule sculpted 3D leaves
+                // with exact SDF sticker outline (zero leaf breakthrough!) and per-pixel 3D Z-buffer
+                // occlusion against ALL 9 body parts including metaball fillets (zero body/ear clipping!).
+                #[derive(Clone, Copy)]
+                struct SproutCap {
+                    ax: f64,
+                    ay: f64,
+                    az: f64,
+                    ra: f64,
+                    bx: f64,
+                    by: f64,
+                    bz: f64,
+                    rb: f64,
+                }
+                let make_cap = |a: ProjPt, ra: f64, b: ProjPt, rb: f64| SproutCap {
+                    ax: a.x,
+                    ay: a.y,
+                    az: a.depth,
+                    ra,
+                    bx: b.x,
+                    by: b.y,
+                    bz: b.depth,
+                    rb,
+                };
+
+                let s_p0 = hp(0.0, -1.0, 0.0);
+                let s_p1 = add(hp(0.4, 5.8, 0.1), sway_w, 0.45);
+                let s_p2 = add(hp(0.9, 11.4, 0.2), sway_w, 0.85);
+                const STEM_N: usize = 5;
+                let mut stem_pts = [ProjPt {
+                    x: 0.0,
+                    y: 0.0,
+                    depth: 0.0,
+                }; STEM_N + 1];
+                let mut stem_r = [0.0; STEM_N + 1];
+                for i in 0..=STEM_N {
+                    let t = i as f64 / STEM_N as f64;
+                    stem_pts[i] = project(bez(s_p0, s_p1, s_p2, t));
+                    stem_r[i] = mix(1.50, 1.25, t);
+                }
+                let mut stem_caps = [make_cap(stem_pts[0], 1.0, stem_pts[0], 1.0); STEM_N];
+                for i in 0..STEM_N {
+                    stem_caps[i] = make_cap(stem_pts[i], stem_r[i], stem_pts[i + 1], stem_r[i + 1]);
+                }
+
+                // Left & right silky-smooth 3D arching teardrop leaves (8 fine segments along curved 3D Bezier
+                // spine with continuous `sin(t * PI)^0.72` leaf-blade width profile — ZERO capsule beading at 360°!)
+                const LEAF_N: usize = 8;
+                let build_leaf = |p0: Vec3, p1: Vec3, p2: Vec3, r_max: f64| -> [SproutCap; LEAF_N] {
+                    let mut pts = [ProjPt {
+                        x: 0.0,
+                        y: 0.0,
+                        depth: 0.0,
+                    }; LEAF_N + 1];
+                    let mut rad = [0.0; LEAF_N + 1];
+                    for i in 0..=LEAF_N {
+                        let t = i as f64 / LEAF_N as f64;
+                        pts[i] = project(bez(p0, p1, p2, t));
+                        let env = (t * PI).sin().max(0.0).powf(0.72);
+                        rad[i] = (0.85 + (r_max - 0.85) * env) * (1.0 - 0.12 * t);
+                    }
+                    let mut caps = [make_cap(pts[0], 1.0, pts[0], 1.0); LEAF_N];
+                    for i in 0..LEAF_N {
+                        caps[i] = make_cap(pts[i], rad[i], pts[i + 1], rad[i + 1]);
+                    }
+                    caps
+                };
+                let leaf_l = build_leaf(
+                    s_p2,
+                    add(hp(-4.2, 16.0, 0.9), sway_w, 0.95),
+                    add(hp(-9.2, 13.8, 1.2), sway_w, 1.00),
+                    3.05,
+                );
+                let leaf_r = build_leaf(
+                    s_p2,
+                    add(hp(5.4, 15.6, -0.5), sway_w, 0.95),
+                    add(hp(10.6, 13.0, -0.8), sway_w, 1.00),
+                    3.20,
+                );
+
+                let eval_part = |caps: &[SproutCap], k_sm: f64, u: f64, v: f64| -> (f64, f64, f64) {
+                    let mut d = 1e9_f64;
+                    let mut ws = 0.0_f64;
+                    let mut z_acc = 0.0_f64;
+                    let mut r_acc = 0.0_f64;
+                    let mut c_dist = 1e9_f64;
+                    for cp in caps {
+                        let dx = cp.bx - cp.ax;
+                        let dy = cp.by - cp.ay;
+                        let l2 = dx * dx + dy * dy;
+                        let t = if l2 > 1e-6 {
+                            (((u - cp.ax) * dx + (v - cp.ay) * dy) / l2).clamp(0.0, 1.0)
+                        } else {
+                            0.0
+                        };
+                        let cx = cp.ax + dx * t;
+                        let cy = cp.ay + dy * t;
+                        let cz = cp.az + (cp.bz - cp.az) * t;
+                        let rc = cp.ra + (cp.rb - cp.ra) * t;
+                        let dist = (u - cx).hypot(v - cy);
+                        let di = dist - rc;
+                        if dist < c_dist {
+                            c_dist = dist;
+                        }
+                        if d > 1e8 {
+                            d = di;
+                        } else if k_sm > 0.0 {
+                            let h = (k_sm - (di - d).abs()).max(0.0) / k_sm;
+                            d = di.min(d) - h * h * k_sm * 0.25;
+                        } else {
+                            d = d.min(di);
+                        }
+                        let arg = di.max(0.0) * (1.0 / 1.6) + (dist / (rc + 2.0)).powi(2) * 0.5;
+                        let tx_w = 1.0 + arg * 0.25;
+                        let tx2 = tx_w * tx_w;
+                        let w = 1.0 / (tx2 * tx2);
+                        ws += w;
+                        z_acc += w * cz;
+                        r_acc += w * rc;
+                    }
+                    let base_z = if ws > 1e-12 { z_acc / ws } else { -1e9 };
+                    let r_eff = if ws > 1e-12 {
+                        (r_acc / ws).max(0.8)
+                    } else {
+                        1.2
+                    };
+                    let inside = (-d).max(0.0);
+                    let h_in = inside.min(r_eff);
+                    let dome = (h_in * (2.0 * r_eff - h_in)).max(0.0).sqrt();
+                    (d, base_z + dome, c_dist / r_eff.max(1e-3))
+                };
+
+                let mut u_min = f64::INFINITY;
+                let mut u_max = f64::NEG_INFINITY;
+                let mut v_min = f64::INFINITY;
+                let mut v_max = f64::NEG_INFINITY;
+                for cp in stem_caps.iter().chain(leaf_l.iter()).chain(leaf_r.iter()) {
+                    u_min = u_min.min(cp.ax - cp.ra).min(cp.bx - cp.rb);
+                    u_max = u_max.max(cp.ax + cp.ra).max(cp.bx + cp.rb);
+                    v_min = v_min.min(cp.ay - cp.ra).min(cp.by - cp.rb);
+                    v_max = v_max.max(cp.ay + cp.ra).max(cp.by + cp.rb);
+                }
+
                 if pass == AccPass::Outline {
-                    if let Some(sc) = sticker_col {
-                        ctx.set_stroke_style(sc);
-                        ctx.set_line_width(7.2);
-                        ctx.begin_path();
-                        ctx.move_to(b.x, b.y);
-                        ctx.quadratic_curve_to(m.x, m.y, t.x, t.y);
-                        ctx.move_to(t.x, t.y);
-                        ctx.line_to(l_tip.x, l_tip.y);
-                        ctx.move_to(t.x, t.y);
-                        ctx.line_to(r_tip.x, r_tip.y);
-                        ctx.stroke();
+                    let Some(sc) = sticker_col else {
+                        ctx.restore();
+                        return;
+                    };
+                    // Trace exact smooth SDF outline around VISIBLE parts of the stem & both curved 3D leaves
+                    // (zero outline breakthrough by curved leaves AND zero phantom bump when hidden behind body!)
+                    let pad = OUTLINE + 2.5;
+                    let gs = 0.55_f64;
+                    let gx = u_min - pad;
+                    let gy = v_min - pad;
+                    let gw = (((u_max - u_min + pad * 2.0) / gs).ceil() as usize + 2).max(4);
+                    let gh = (((v_max - v_min + pad * 2.0) / gs).ceil() as usize + 2).max(4);
+                    let n_aux = gw * gh;
+                    self.aux_field.resize(n_aux, FAR_VAL);
+                    self.aux_field[..n_aux].fill(FAR_VAL);
+                    let mut any_vis = false;
+                    // First mark exact visible sprout core pixels (`vis > 0.15`), then compute Euclidean/SDF outline
+                    for y in 0..gh {
+                        let v = gy + y as f64 * gs;
+                        let row = y * gw;
+                        for x in 0..gw {
+                            let u = gx + x as f64 * gs;
+                            let (ds, zs, _) = eval_part(&stem_caps, 0.4, u, v);
+                            let (dl, zl, _) = eval_part(&leaf_l, 0.0, u, v);
+                            let (dr, zr, _) = eval_part(&leaf_r, 0.0, u, v);
+                            let (d_min, z_best) = if ds <= dl && ds <= dr {
+                                (ds, zs)
+                            } else if dl <= dr {
+                                (dl, zl)
+                            } else {
+                                (dr, zr)
+                            };
+                            if d_min <= OUTLINE + 1.5 {
+                                let (in_fur, occ) = self.body_occlusion_at(u, v);
+                                if d_min <= 0.15 && !(in_fur > 0.70 && occ > z_best + 0.65) {
+                                    any_vis = true;
+                                }
+                                // Push strictly occluded interior points out of the outline field so a hidden sprout
+                                // can NEVER poke a phantom white bump outside the body silhouette!
+                                if in_fur > 0.80 && occ > z_best + 1.25 {
+                                    self.aux_field[row + x] = (d_min + OUTLINE + 2.0) as f32;
+                                } else {
+                                    self.aux_field[row + x] = d_min as f32;
+                                }
+                            }
+                        }
+                    }
+                    if any_vis {
+                        self.aux_link.resize(n_aux * 2, -1);
+                        let loops = Self::trace_buf(
+                            &self.aux_field[..n_aux],
+                            &mut self.aux_link[..(n_aux * 2)],
+                            &mut self.trace_tmp,
+                            gw,
+                            gh,
+                            gx,
+                            gy,
+                            gs,
+                            (OUTLINE + 0.15) as f32,
+                            2,
+                            None,
+                        );
+                        ctx.set_fill_style(sc);
+                        Self::curves(ctx, &loops);
+                        ctx.fill();
                     }
                 } else {
-                    ctx.set_stroke_style(Rgba::from_hex(0x4E8E3A));
-                    ctx.set_line_width(2.4);
-                    ctx.begin_path();
-                    ctx.move_to(b.x, b.y);
-                    ctx.quadratic_curve_to(m.x, m.y, t.x, t.y);
-                    ctx.stroke();
-                    for tip in [l_tip, r_tip] {
+                    let [sx, ky, kx, sy, tx, ty] = ctx.current_transform();
+                    let det = sx * sy - kx * ky;
+                    if det.abs() <= 1e-8 {
+                        ctx.restore();
+                        return;
+                    }
+                    let inv_det = 1.0 / det;
+                    let px_scale = sx.hypot(ky).max(0.1);
+                    let aa_rig = (0.72 / px_scale).clamp(0.14, 0.85);
+                    let margin = 1.5;
+                    let corners = [
+                        (u_min - margin, v_min - margin),
+                        (u_max + margin, v_min - margin),
+                        (u_max + margin, v_max + margin),
+                        (u_min - margin, v_max + margin),
+                    ];
+                    let mut px_min = f64::INFINITY;
+                    let mut py_min = f64::INFINITY;
+                    let mut px_max = f64::NEG_INFINITY;
+                    let mut py_max = f64::NEG_INFINITY;
+                    for (cu, cv) in corners {
+                        let px = sx * cu + kx * cv + tx;
+                        let py = ky * cu + sy * cv + ty;
+                        px_min = px_min.min(px);
+                        py_min = py_min.min(py);
+                        px_max = px_max.max(px);
+                        py_max = py_max.max(py);
+                    }
+                    let pw = ctx.width() as usize;
+                    let ph = ctx.height() as usize;
+                    let x0 = (px_min.floor() as isize).clamp(0, pw as isize) as usize;
+                    let y0 = (py_min.floor() as isize).clamp(0, ph as isize) as usize;
+                    let x1 = (px_max.ceil() as isize).clamp(0, pw as isize) as usize;
+                    let y1 = (py_max.ceil() as isize).clamp(0, ph as isize) as usize;
+                    if x0 < x1 && y0 < y1 {
+                        let lx = -0.34_f64;
+                        let ly = 0.56_f64;
+                        let lz = 0.755_f64;
+                        let hx = -0.185_f64;
+                        let hy = 0.305_f64;
+                        let hz = 0.934_f64;
+                        let eps = 0.32_f64;
+                        let g_alpha = ctx.global_alpha();
+                        let data = ctx.pixmap.data_mut();
+
+                        for py in y0..y1 {
+                            let pdy = py as f64 + 0.5 - ty;
+                            let row_off = py * pw * 4;
+                            for px in x0..x1 {
+                                let pdx = px as f64 + 0.5 - tx;
+                                let u = (sy * pdx - kx * pdy) * inv_det;
+                                let v = (-ky * pdx + sx * pdy) * inv_det;
+
+                                let (ds, zs, _) = eval_part(&stem_caps, 0.4, u, v);
+                                let (dl, zl, cl) = eval_part(&leaf_l, 0.0, u, v);
+                                let (dr, zr, cr) = eval_part(&leaf_r, 0.0, u, v);
+                                if ds > aa_rig && dl > aa_rig && dr > aa_rig {
+                                    continue;
+                                }
+
+                                // Sort overlapping {stem, left_leaf, right_leaf} strictly back-to-front by 3D depth!
+                                let mut parts: [(f64, f64, f64, u8); 3] = [
+                                    (zs, ds, 1.0, 0),
+                                    (zl, dl, cl, 1),
+                                    (zr, dr, cr, 2),
+                                ];
+                                if parts[0].0 > parts[1].0 {
+                                    parts.swap(0, 1);
+                                }
+                                if parts[1].0 > parts[2].0 {
+                                    parts.swap(1, 2);
+                                }
+                                if parts[0].0 > parts[1].0 {
+                                    parts.swap(0, 1);
+                                }
+
+                                let (in_fur, occ) = self.body_occlusion_at(u, v);
+                                let idx = row_off + px * 4;
+
+                                for (z_surf, d_sdf, c_norm, kind) in parts {
+                                    if d_sdf > aa_rig {
+                                        continue;
+                                    }
+                                    let cov = smooth(-d_sdf, -aa_rig, aa_rig);
+                                    if cov <= 0.002 {
+                                        continue;
+                                    }
+                                    let vis = if in_fur > 0.002 && occ > z_surf + 0.06 {
+                                        1.0 - in_fur * smooth(occ - z_surf, 0.06, 1.05)
+                                    } else {
+                                        1.0
+                                    };
+                                    let a_f = (cov * vis * g_alpha).clamp(0.0, 1.0);
+                                    if a_f <= 0.002 {
+                                        continue;
+                                    }
+
+                                    // Analytical 3D normal from smooth capsule dome heightfield
+                                    let (caps_ref, k_sm): (&[SproutCap], f64) = match kind {
+                                        0 => (&stem_caps, 0.4),
+                                        1 => (&leaf_l, 0.0),
+                                        _ => (&leaf_r, 0.0),
+                                    };
+                                    let (_, z_xp, _) = eval_part(caps_ref, k_sm, u + eps, v);
+                                    let (_, z_xm, _) = eval_part(caps_ref, k_sm, u - eps, v);
+                                    let (_, z_yp, _) = eval_part(caps_ref, k_sm, u, v + eps);
+                                    let (_, z_ym, _) = eval_part(caps_ref, k_sm, u, v - eps);
+                                    let dz_du = (z_xp - z_xm) / (2.0 * eps);
+                                    let dz_dv = (z_yp - z_ym) / (2.0 * eps);
+                                    let n_len = (dz_du * dz_du + dz_dv * dz_dv + 1.0).sqrt();
+                                    let nx = -dz_du / n_len;
+                                    let ny = dz_dv / n_len;
+                                    let nz = 1.0 / n_len;
+
+                                    let ndl = nx * lx + ny * ly + nz * lz;
+                                    let wrap = (ndl * 0.56 + 0.44).clamp(0.0, 1.0);
+                                    let shade = wrap.powf(0.88);
+                                    let spec = (nx * hx + ny * hy + nz * hz).max(0.0).powf(16.0);
+                                    let edge = (1.0 - nz).powf(2.2);
+
+                                    let (r_c, g_c, b_c) = if kind == 0 {
+                                        // Rich botanical stem green
+                                        let r = mix(56.0, 102.0, shade) + spec * 32.0 - edge * 22.0;
+                                        let g = mix(106.0, 168.0, shade) + spec * 38.0 - edge * 28.0;
+                                        let b = mix(42.0, 74.0, shade) + spec * 24.0 - edge * 18.0;
+                                        (r.clamp(0.0, 255.0), g.clamp(0.0, 255.0), b.clamp(0.0, 255.0))
+                                    } else {
+                                        // Fresh plush spring leaf green + delicate centerline midrib highlight + dark rim
+                                        let vein = (1.0 - smooth(c_norm, 0.04, 0.24)) * 0.22;
+                                        let r = mix(64.0, 146.0, shade) + vein * 45.0 + spec * 55.0 - edge * 34.0;
+                                        let g = mix(138.0, 224.0, shade) + vein * 36.0 + spec * 62.0 - edge * 48.0;
+                                        let b = mix(44.0, 92.0, shade) + vein * 20.0 + spec * 38.0 - edge * 26.0;
+                                        (r.clamp(0.0, 255.0), g.clamp(0.0, 255.0), b.clamp(0.0, 255.0))
+                                    };
+
+                                    let inv = 1.0 - a_f;
+                                    data[idx] = (r_c * a_f + data[idx] as f64 * inv)
+                                        .round()
+                                        .clamp(0.0, 255.0) as u8;
+                                    data[idx + 1] = (g_c * a_f + data[idx + 1] as f64 * inv)
+                                        .round()
+                                        .clamp(0.0, 255.0) as u8;
+                                    data[idx + 2] = (b_c * a_f + data[idx + 2] as f64 * inv)
+                                        .round()
+                                        .clamp(0.0, 255.0) as u8;
+                                    data[idx + 3] = (a_f * 255.0 + data[idx + 3] as f64 * inv)
+                                        .round()
+                                        .clamp(0.0, 255.0) as u8;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            Accessory::Eyeball => {
+                if pass == AccPass::BehindHead {
+                    ctx.restore();
+                    return;
+                }
+                // Cute glossy 3D red-iris Eyeball ornament perched on top of the head, slightly shifted
+                // to the viewer's right (`+x`), with true 3D head-coupled iris gaze & pixel-exact 3D Z-buffer
+                // occlusion against ALL 9 body parts (zero body/ear clipping & zero outline piercing!).
+                let sd = prof.skull_dim;
+                let r_eye = 7.4;
+                // Anchor on the upper-right crown surface and embed 22% snugly so it never floats with a gap
+                let (anc_x, anc_z) = if is_tall_ears {
+                    (4.5, 4.8)
+                } else {
+                    (6.0, 2.4)
+                };
+                let sy_surf = sd[1]
+                    * (1.0 - (anc_x / sd[0]).powi(2) - (anc_z / sd[2]).powi(2))
+                        .max(0.0)
+                        .sqrt();
+                let n_surf = nrm(
+                    v3(
+                        anc_x / (sd[0] * sd[0]),
+                        sy_surf / (sd[1] * sd[1]),
+                        anc_z / (sd[2] * sd[2]),
+                    ),
+                    v3(0.0, 1.0, 0.0),
+                );
+                let eye_c_local = add(v3(anc_x, sy_surf, anc_z), n_surf, r_eye * 0.78);
+                let eye_c = add(
+                    sk.hp(eye_c_local.x, eye_c_local.y, eye_c_local.z),
+                    sway_w,
+                    0.06,
+                );
+                let q_eye = project(eye_c);
+
+                if pass == AccPass::Outline {
+                    let Some(sc) = sticker_col else {
+                        ctx.restore();
+                        return;
+                    };
+                    // Emit exact `r_eye + OUTLINE` sticker halo ONLY when at least part of the eyeball is visible!
+                    let samples = [
+                        (q_eye.x, q_eye.y, q_eye.depth + r_eye),
+                        (q_eye.x - r_eye * 0.78, q_eye.y, q_eye.depth + r_eye * 0.62),
+                        (q_eye.x + r_eye * 0.78, q_eye.y, q_eye.depth + r_eye * 0.62),
+                        (q_eye.x, q_eye.y - r_eye * 0.78, q_eye.depth + r_eye * 0.62),
+                        (q_eye.x, q_eye.y + r_eye * 0.78, q_eye.depth + r_eye * 0.62),
+                    ];
+                    let any_vis = samples.iter().any(|&(su, sv, sz)| {
+                        let (in_fur, occ) = self.body_occlusion_at(su, sv);
+                        !(in_fur > 0.78 && occ > sz + 0.65)
+                    });
+                    if any_vis {
+                        ctx.set_fill_style(sc);
                         ctx.begin_path();
-                        ctx.move_to(t.x, t.y);
-                        ctx.quadratic_curve_to(
-                            (t.x + tip.x) * 0.5,
-                            (t.y + tip.y) * 0.5 - 4.2,
-                            tip.x,
-                            tip.y,
-                        );
-                        ctx.quadratic_curve_to(
-                            (t.x + tip.x) * 0.5,
-                            (t.y + tip.y) * 0.5 + 3.2,
-                            t.x,
-                            t.y,
-                        );
-                        ctx.close_path();
-                        ctx.set_fill_style(Rgba::from_hex(0x6CC644));
+                        ctx.arc(q_eye.x, q_eye.y, r_eye + OUTLINE, 0.0, TAU);
                         ctx.fill();
-                        ctx.set_stroke_style(Rgba::from_hex(0x478A2C));
-                        ctx.set_line_width(1.1);
-                        ctx.stroke();
+                    }
+                } else {
+                    let [sx, ky, kx, sy, tx, ty] = ctx.current_transform();
+                    let det = sx * sy - kx * ky;
+                    if det.abs() <= 1e-8 {
+                        ctx.restore();
+                        return;
+                    }
+                    let inv_det = 1.0 / det;
+                    let px_scale = sx.hypot(ky).max(0.1);
+                    let aa_rig = (0.72 / px_scale).clamp(0.14, 0.85);
+                    let margin = r_eye + 1.5;
+                    let corners = [
+                        (q_eye.x - margin, q_eye.y - margin),
+                        (q_eye.x + margin, q_eye.y - margin),
+                        (q_eye.x + margin, q_eye.y + margin),
+                        (q_eye.x - margin, q_eye.y + margin),
+                    ];
+                    let mut px_min = f64::INFINITY;
+                    let mut py_min = f64::INFINITY;
+                    let mut px_max = f64::NEG_INFINITY;
+                    let mut py_max = f64::NEG_INFINITY;
+                    for (cu, cv) in corners {
+                        let px = sx * cu + kx * cv + tx;
+                        let py = ky * cu + sy * cv + ty;
+                        px_min = px_min.min(px);
+                        py_min = py_min.min(py);
+                        px_max = px_max.max(px);
+                        py_max = py_max.max(py);
+                    }
+                    let pw = ctx.width() as usize;
+                    let ph = ctx.height() as usize;
+                    let x0 = (px_min.floor() as isize).clamp(0, pw as isize) as usize;
+                    let y0 = (py_min.floor() as isize).clamp(0, ph as isize) as usize;
+                    let x1 = (px_max.ceil() as isize).clamp(0, pw as isize) as usize;
+                    let y1 = (py_max.ceil() as isize).clamp(0, ph as isize) as usize;
+
+                    // True 3D iris orientation coupled to the head (looking forward, slightly tilted up & right)
+                    let gaze_loc = nrm(v3(0.08, 0.14, 0.985), v3(0.0, 0.0, 1.0));
+                    let right_loc = nrm(cross(v3(0.0, 1.0, 0.0), gaze_loc), v3(1.0, 0.0, 0.0));
+                    let up_loc = nrm(cross(gaze_loc, right_loc), v3(0.0, 1.0, 0.0));
+                    let to_world_dir = |v: Vec3| -> Vec3 {
+                        nrm_z(v3(
+                            sk.head_axes.x.x * v.x + sk.head_axes.y.x * v.y + sk.head_axes.z.x * v.z,
+                            sk.head_axes.x.y * v.x + sk.head_axes.y.y * v.y + sk.head_axes.z.y * v.z,
+                            sk.head_axes.x.z * v.x + sk.head_axes.y.z * v.y + sk.head_axes.z.z * v.z,
+                        ))
+                    };
+                    let ew_x = to_world_dir(right_loc);
+                    let ew_y = to_world_dir(up_loc);
+                    let ew_z = to_world_dir(gaze_loc);
+                    let seat_up_w = to_world_dir(n_surf);
+
+                    let lx = -0.34_f64;
+                    let ly = 0.56_f64;
+                    let lz = 0.755_f64;
+                    let hx = -0.185_f64;
+                    let hy = 0.305_f64;
+                    let hz = 0.934_f64;
+                    let g_alpha = ctx.global_alpha();
+                    let data = ctx.pixmap.data_mut();
+
+                    if x0 < x1 && y0 < y1 {
+                        for py in y0..y1 {
+                            let pdy = py as f64 + 0.5 - ty;
+                            let row_off = py * pw * 4;
+                            for px in x0..x1 {
+                                let pdx = px as f64 + 0.5 - tx;
+                                let u = (sy * pdx - kx * pdy) * inv_det;
+                                let v = (-ky * pdx + sx * pdy) * inv_det;
+
+                                let dist = (u - q_eye.x).hypot(v - q_eye.y);
+                                let d_sdf = dist - r_eye;
+                                if d_sdf > aa_rig {
+                                    continue;
+                                }
+                                let cov = smooth(-d_sdf, -aa_rig, aa_rig);
+                                if cov <= 0.002 {
+                                    continue;
+                                }
+
+                                let mut du = (u - q_eye.x) / r_eye;
+                                let mut dv = (v - q_eye.y) / r_eye;
+                                let r2 = du * du + dv * dv;
+                                let dz = if r2 < 1.0 {
+                                    (1.0 - r2).sqrt()
+                                } else {
+                                    let inv = 1.0 / r2.sqrt().max(1e-6);
+                                    du *= inv;
+                                    dv *= inv;
+                                    0.0
+                                };
+
+                                // Pixel-exact 3D Z-buffer test against ALL 9 body parts (incl. metaball fillets!)
+                                let surf_z = q_eye.depth + dz * r_eye;
+                                let (in_fur, occ) = self.body_occlusion_at(u, v);
+                                let vis = if in_fur > 0.002 && occ > surf_z + 0.06 {
+                                    1.0 - in_fur * smooth(occ - surf_z, 0.06, 1.05)
+                                } else {
+                                    1.0
+                                };
+                                let a_f = (cov * vis * g_alpha).clamp(0.0, 1.0);
+                                if a_f <= 0.002 {
+                                    continue;
+                                }
+
+                                // Screen-space studio normal + exact world-space normal
+                                let snx = du;
+                                let sny = -dv;
+                                let snz = dz;
+                                let n_w = v3(du, -dv * ce_v + dz * se_v, dv * se_v + dz * ce_v);
+                                let ex = dot(n_w, ew_x);
+                                let ey = dot(n_w, ew_y);
+                                let ez = dot(n_w, ew_z);
+                                let seat_h = dot(n_w, seat_up_w);
+
+                                // Glossy white porcelain sclera base with soft ambient occlusion where it meets the skull
+                                let ndl = snx * lx + sny * ly + snz * lz;
+                                let wrap = (ndl * 0.52 + 0.48).clamp(0.0, 1.0);
+                                let shade = wrap.powf(0.84);
+                                let base_ao = 1.0 - smooth(-seat_h, 0.45, 0.92) * 0.22;
+                                let mut r = mix(208.0, 255.0, shade) * base_ao;
+                                let mut g = mix(204.0, 252.0, shade) * base_ao;
+                                let mut b = mix(218.0, 255.0, shade) * base_ao;
+
+                                // True 3D spherical projection of the custom hand-painted red cat-slit iris (`eyeball_iris.png`)
+                                let mut iris_cov = 0.0_f64;
+                                if ez > 0.02 {
+                                    let rho = ex.hypot(ey);
+                                    let iris_r = 0.72;
+                                    if rho < iris_r + 0.08 {
+                                        let front_f = smooth(ez, 0.02, 0.16);
+                                        if let Some(tex) = IrisTex::get() {
+                                            let cx_t = (tex.w as f64 - 1.0) * 0.5;
+                                            let cy_t = (tex.h as f64 - 1.0) * 0.5;
+                                            let rad_t = cx_t.min(cy_t) - 1.0;
+                                            let tx = cx_t + (ex / iris_r) * rad_t;
+                                            let ty = cy_t - (ey / iris_r) * rad_t;
+                                            let foot =
+                                                (rad_t / (r_eye * iris_r * px_scale).max(1.0)) * 0.30;
+                                            let s = tex.sample_aa(tx, ty, foot);
+                                            let a_t = (s[3] / 255.0).clamp(0.0, 1.0) * front_f;
+                                            if a_t > 0.002 {
+                                                let inv_a = 1.0 / (s[3] / 255.0).max(1e-4);
+                                                let mut ir = (s[0] * inv_a).clamp(0.0, 255.0);
+                                                let mut ig = (s[1] * inv_a).clamp(0.0, 255.0);
+                                                let mut ib = (s[2] * inv_a).clamp(0.0, 255.0);
+                                                // Subtle 3D shading as the eye turns sideways, keeping the painted white catchlight crisp
+                                                let is_hi = smooth(ir.min(ig).min(ib), 195.0, 240.0);
+                                                let light_k = mix(mix(0.84, 1.03, wrap), 1.0, is_hi);
+                                                ir = (ir * light_k).clamp(0.0, 255.0);
+                                                ig = (ig * light_k).clamp(0.0, 255.0);
+                                                ib = (ib * light_k).clamp(0.0, 255.0);
+                                                r = mix(r, ir, a_t);
+                                                g = mix(g, ig, a_t);
+                                                b = mix(b, ib, a_t);
+                                                iris_cov = a_t;
+                                            }
+                                        }
+                                    }
+                                }
+
+                                // Soft wet specular on sclera (suppressed over iris so the user's painted highlight stays crisp)
+                                let spec = (snx * hx + sny * hy + snz * hz).max(0.0).powf(28.0)
+                                    * mix(0.38, 0.08, iris_cov);
+                                let edge = (1.0 - snz).powf(2.4) * 0.54;
+                                let r_c = (mix(r + spec * 255.0, 92.0, edge)).clamp(0.0, 255.0);
+                                let g_c = (mix(g + spec * 255.0, 84.0, edge)).clamp(0.0, 255.0);
+                                let b_c = (mix(b + spec * 255.0, 104.0, edge)).clamp(0.0, 255.0);
+
+                                let idx = row_off + px * 4;
+                                let inv = 1.0 - a_f;
+                                data[idx] = (r_c * a_f + data[idx] as f64 * inv)
+                                    .round()
+                                    .clamp(0.0, 255.0) as u8;
+                                data[idx + 1] = (g_c * a_f + data[idx + 1] as f64 * inv)
+                                    .round()
+                                    .clamp(0.0, 255.0) as u8;
+                                data[idx + 2] = (b_c * a_f + data[idx + 2] as f64 * inv)
+                                    .round()
+                                    .clamp(0.0, 255.0) as u8;
+                                data[idx + 3] = (a_f * 255.0 + data[idx + 3] as f64 * inv)
+                                    .round()
+                                    .clamp(0.0, 255.0) as u8;
+                            }
+                        }
                     }
                 }
             }
@@ -3414,6 +4509,7 @@ impl BipedRig {
                 let out_loops = Self::trace_buf(
                     &self.sum,
                     &mut self.link,
+                    &mut self.trace_tmp,
                     self.gw,
                     self.gh,
                     self.gx,
@@ -3425,6 +4521,7 @@ impl BipedRig {
                 );
                 Self::curves(ctx, &out_loops);
                 ctx.fill();
+                self.draw_collar_bell(ctx, &sk, &prof, Some(sc), true);
                 self.draw_accessory(
                     ctx,
                     &sk,
@@ -3456,6 +4553,7 @@ impl BipedRig {
         let fur_loops = Self::trace_buf(
             &self.sum,
             &mut self.link,
+            &mut self.trace_tmp,
             self.gw,
             self.gh,
             self.gx,
@@ -3475,6 +4573,7 @@ impl BipedRig {
             self.draw_rims(ctx, px, &prof);
         }
         self.draw_collar(ctx, &sk, &prof, &fur_loops);
+        self.draw_collar_bell(ctx, &sk, &prof, sticker_col, false);
         if opts.wings {
             self.draw_wings(ctx, &sk, pose, sticker_col, WingPass::Front);
         }
@@ -4251,7 +5350,7 @@ pub fn render_avatar_canvas(
     let mut pose = crate::pose::rest();
     pose.root.yaw = -0.18;
     let (ix, iy, iscale) = match ch {
-        CharacterId::Gaetteok => (16.2, 34.5, 0.42),
+        CharacterId::Gaetteok | CharacterId::GaetteokBlueBell => (16.2, 34.5, 0.42),
         CharacterId::Doknyang => (16.2, 37.5, 0.42),
     };
     rig.draw(
@@ -4278,6 +5377,7 @@ pub fn render_avatar_canvas(
 }
 
 /// Builds a multi-resolution Windows `.ico` (16/32/48/256px PNG-encoded frames) from `BipedRig`.
+#[cfg(feature = "dev-audit")]
 pub fn build_character_ico(ch: CharacterId) -> Result<Vec<u8>, String> {
     let sizes: [u32; 4] = [16, 32, 48, 256];
     let mut rig = BipedRig::new();

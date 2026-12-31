@@ -9,8 +9,8 @@ use crate::pose::{
     ShadowPose, SpinnerPose, TailPose, TorsoPose, WingPose, rest,
 };
 
-pub const EMBEDDED_DEFAULT_ANIM_JSON: &str =
-    include_str!("../assets/default_custom_anim.json");
+pub const EMBEDDED_DEFAULT_ANIM_LZ: &[u8] =
+    include_bytes!(concat!(env!("OUT_DIR"), "/default_custom_anim.json.lz"));
 
 #[repr(C)]
 #[derive(Default)]
@@ -51,9 +51,9 @@ pub struct BranchRules {
     pub scratch_chance: f64,
     pub idle_switch_min: f64,
     pub idle_switch_max: f64,
-    /// Relative random weights for the 5 Idle poses:
-    /// `[IdleSitTilt, IdleHugKnees, LieSide, IdleProneKick, IdleSitNod]`
-    pub idle_weights: [f64; 5],
+    /// Relative random weights for the 6 Idle poses:
+    /// `[IdleSitTilt, IdleHugKnees, LieSide, IdleProneKick, IdleSitNod, SnowAngel]`
+    pub idle_weights: [f64; 6],
     pub shake_gently_wiggle_chance: f64,
     pub shake_gently_flutter_chance: f64,
     pub soft_len_max: f64,
@@ -74,7 +74,7 @@ impl Default for BranchRules {
             scratch_chance: 0.08,
             idle_switch_min: 16.0,
             idle_switch_max: 30.0,
-            idle_weights: [1.0, 1.0, 1.0, 1.0, 1.0],
+            idle_weights: [1.0, 1.0, 1.0, 1.0, 1.0, 1.0],
             shake_gently_wiggle_chance: 0.33,
             shake_gently_flutter_chance: 0.33,
             soft_len_max: 520.0,
@@ -263,6 +263,7 @@ pub fn is_idle_loop_clip(id: ClipId) -> bool {
             | ClipId::IdleSitNod
             | ClipId::IdleHugKnees
             | ClipId::LieSide
+            | ClipId::SnowAngel
             | ClipId::IdleProneKick
     )
 }
@@ -527,10 +528,12 @@ impl CustomAnimPack {
         }
     }
 
-    /// Parses the custom animation pack baked into the binary at compile time,
+    /// Parses the custom animation pack baked into the binary at compile time (LZSS-compressed),
     /// so distributing `CakeCursor.exe` as a single standalone file requires no external JSON.
     pub fn embedded_default() -> Self {
-        parse_json(EMBEDDED_DEFAULT_ANIM_JSON)
+        crate::lzss::decompress(EMBEDDED_DEFAULT_ANIM_LZ)
+            .and_then(|bytes| String::from_utf8(bytes).ok())
+            .and_then(|text| parse_json(&text).ok())
             .map(|v| Self::from_json(&v))
             .unwrap_or_default()
     }

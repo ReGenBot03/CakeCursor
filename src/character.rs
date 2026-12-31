@@ -168,13 +168,22 @@ pub fn window_theme_bg_hex() -> u32 {
     }
 }
 
-/// The two bipedal chibi characters in CakeCursor (zero legacy quadruped characters).
+/// The bipedal chibi character skins in CakeCursor (zero legacy quadruped characters).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum CharacterId {
-    /// 1번 강아지 '개떡이' — soft mochi-peach puppy, drooping floppy ears, sky-blue collar, flat `—` mouth, short curling tail.
+    /// 1번 강아지 '개떡이' (옅은 회색 목줄) — soft mochi-cream puppy, drooping floppy ears, light-gray collar, flat `—` mouth, short curling tail.
     Gaetteok,
-    /// 2번 고양이 '독냥이' — sleek black cat, tall rounded ears with character-right bent tip, red collar, `:3` mouth, S-curved tail.
+    /// 1-2번 강아지 '개떡이' (파란 목줄 + 은색 방울) — soft mochi-cream puppy, blue collar with small silver bell.
+    GaetteokBlueBell,
+    /// 2번 고양이 '독냥이' — sleek black cat, tall rounded ears with character-right bent tip, red collar with gold bell, `:3` mouth, S-curved tail.
     Doknyang,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BellStyle {
+    None,
+    Gold,
+    Silver,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -220,6 +229,7 @@ pub struct CharacterProfile {
     pub rim_hex: u32,
     pub is_light: bool,
     pub collar_hex: u32,
+    pub collar_bell: BellStyle,
     pub eye_fill_hex: u32,
     pub eye_ring_hex: Option<u32>,
     pub eye_shine: bool,
@@ -234,57 +244,82 @@ pub struct CharacterProfile {
 }
 
 impl CharacterId {
-    pub const ALL: [CharacterId; 2] = [CharacterId::Gaetteok, CharacterId::Doknyang];
+    /// Canonical multi-character priority & UI table order:
+    /// Cursor -> 독냥이 -> 개떡이 (파란줄) -> 개떡이 (회색줄)
+    pub const ALL: [CharacterId; 3] = [
+        CharacterId::Doknyang,
+        CharacterId::GaetteokBlueBell,
+        CharacterId::Gaetteok,
+    ];
+
+    pub const fn slot_index(self) -> usize {
+        match self {
+            CharacterId::Doknyang => 0,
+            CharacterId::GaetteokBlueBell => 1,
+            CharacterId::Gaetteok => 2,
+        }
+    }
 
     pub fn as_key(self) -> &'static str {
         match self {
             CharacterId::Gaetteok => "gaetteok",
+            CharacterId::GaetteokBlueBell => "gaetteok_blue",
             CharacterId::Doknyang => "doknyang",
         }
     }
 
     pub fn from_key(s: &str) -> Option<Self> {
         match s.trim().to_ascii_lowercase().as_str() {
-            "gaetteok" | "dog" | "1" => Some(CharacterId::Gaetteok),
+            "gaetteok" | "gaetteok_gray" | "dog" | "1" => Some(CharacterId::Gaetteok),
+            "gaetteok_blue" | "gaetteok_bell" | "gaetteok_blue_bell" | "dog_blue" => {
+                Some(CharacterId::GaetteokBlueBell)
+            }
             "doknyang" | "cat" | "2" => Some(CharacterId::Doknyang),
             _ => None,
         }
     }
 
-    pub fn tray_label(self) -> &'static str {
+    pub fn korean_name(self) -> &'static str {
         match self {
-            CharacterId::Gaetteok => "개떡이 (Gaetteok)",
-            CharacterId::Doknyang => "독냥이 (Doknyang)",
+            CharacterId::Doknyang => "독냥이",
+            CharacterId::GaetteokBlueBell => "개떡이 (파란줄)",
+            CharacterId::Gaetteok => "개떡이 (회색줄)",
         }
     }
 
+    pub fn tray_label(self) -> &'static str {
+        self.korean_name()
+    }
+
     pub fn display_name(self) -> &'static str {
-        self.tray_label()
+        self.korean_name()
     }
 
     pub fn short_name(self) -> &'static str {
         match self {
-            CharacterId::Gaetteok => "개떡이",
+            CharacterId::Gaetteok | CharacterId::GaetteokBlueBell => "개떡이",
             CharacterId::Doknyang => "독냥이",
         }
     }
 
     pub fn voice_rate(self) -> f64 {
         match self {
-            CharacterId::Gaetteok => 0.94,
+            CharacterId::Gaetteok | CharacterId::GaetteokBlueBell => 0.94,
             CharacterId::Doknyang => 1.12,
         }
     }
 
     pub fn bubble_words(self) -> (&'static str, &'static str) {
         match self {
-            CharacterId::Gaetteok | CharacterId::Doknyang => ("&*%$♡!", "&*%$♡!"),
+            CharacterId::Gaetteok | CharacterId::GaetteokBlueBell | CharacterId::Doknyang => {
+                ("&*%$♡!", "&*%$♡!")
+            }
         }
     }
 
     pub fn tray_bg_hex(self) -> u32 {
         match self {
-            CharacterId::Gaetteok => 0x262C38,
+            CharacterId::Gaetteok | CharacterId::GaetteokBlueBell => 0x262C38,
             CharacterId::Doknyang => 0xEFE8D6,
         }
     }
@@ -292,11 +327,37 @@ impl CharacterId {
     pub fn profile(self) -> CharacterProfile {
         match self {
             CharacterId::Gaetteok => CharacterProfile {
-                // Soft ivory-cream mochi tone (`#FDF7F4`) with harmonious warm shadow rim for crisp 3D form readability
+                // Soft ivory-cream mochi tone (`#FDF7F4`) with soft light-gray collar (no bell)
                 fur_hex: 0xFDF7F4,
                 rim_hex: 0xD5C4BB,
                 is_light: true,
-                collar_hex: 0x72C2EA,
+                collar_hex: 0xB4B8C0,
+                collar_bell: BellStyle::None,
+                eye_fill_hex: 0x1D1816,
+                eye_ring_hex: None,
+                eye_shine: false,
+                lid_hex: 0x2D2522,
+                mouth_line_hex: 0x1E1816,
+                mouth_open_hex: 0x3D2322,
+                mouth_style: MouthStyle::FlatBar,
+                ear_kind: EarKind::FloppyDog,
+                tail: TailSpec {
+                    len: 21.0,
+                    r0: 3.6,
+                    r_mid: 3.3,
+                    r1: 1.8,
+                    s_curve: false,
+                },
+                skull_dim: [22.8, 17.8, 18.6],
+                spin: [[74, 82, 98], [210, 215, 224]],
+            },
+            CharacterId::GaetteokBlueBell => CharacterProfile {
+                // Soft ivory-cream mochi tone (`#FDF7F4`) with vibrant blue collar + small silver bell
+                fur_hex: 0xFDF7F4,
+                rim_hex: 0xD5C4BB,
+                is_light: true,
+                collar_hex: 0x4D96E6,
+                collar_bell: BellStyle::Silver,
                 eye_fill_hex: 0x1D1816,
                 eye_ring_hex: None,
                 eye_shine: false,
@@ -320,6 +381,7 @@ impl CharacterId {
                 rim_hex: 0x6C748A,
                 is_light: false,
                 collar_hex: 0xC62626,
+                collar_bell: BellStyle::Gold,
                 eye_fill_hex: 0x0B0C10,
                 eye_ring_hex: Some(0x5E6578),
                 eye_shine: true,
@@ -347,16 +409,23 @@ pub enum Accessory {
     None,
     SantaHat,
     LeafSprout,
+    Eyeball,
 }
 
 impl Accessory {
-    pub const ALL: [Accessory; 3] = [Accessory::None, Accessory::SantaHat, Accessory::LeafSprout];
+    pub const ALL: [Accessory; 4] = [
+        Accessory::None,
+        Accessory::SantaHat,
+        Accessory::LeafSprout,
+        Accessory::Eyeball,
+    ];
 
     pub fn as_key(self) -> &'static str {
         match self {
             Accessory::None => "none",
             Accessory::SantaHat => "santa_hat",
             Accessory::LeafSprout => "leaf_sprout",
+            Accessory::Eyeball => "eyeball",
         }
     }
 
@@ -364,6 +433,7 @@ impl Accessory {
         match s.trim().to_ascii_lowercase().as_str() {
             "santa_hat" | "santa" | "1" | "true" => Accessory::SantaHat,
             "leaf_sprout" | "sprout" => Accessory::LeafSprout,
+            "eyeball" | "eye" | "red_eye" => Accessory::Eyeball,
             _ => Accessory::None,
         }
     }
@@ -373,6 +443,7 @@ impl Accessory {
             Accessory::None => 0.0,
             Accessory::SantaHat => 40.0,
             Accessory::LeafSprout => 30.0,
+            Accessory::Eyeball => 34.0,
         }
     }
 }
@@ -380,13 +451,15 @@ impl Accessory {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum OutlineStyle {
     White,
+    Black,
     WindowTheme,
     Hidden,
 }
 
 impl OutlineStyle {
-    pub const ALL: [OutlineStyle; 3] = [
+    pub const ALL: [OutlineStyle; 4] = [
         OutlineStyle::White,
+        OutlineStyle::Black,
         OutlineStyle::WindowTheme,
         OutlineStyle::Hidden,
     ];
@@ -394,6 +467,7 @@ impl OutlineStyle {
     pub fn as_key(self) -> &'static str {
         match self {
             OutlineStyle::White => "white",
+            OutlineStyle::Black => "black",
             OutlineStyle::WindowTheme => "window_theme",
             OutlineStyle::Hidden => "hidden",
         }
@@ -401,6 +475,7 @@ impl OutlineStyle {
 
     pub fn from_key(s: &str) -> Self {
         match s.trim().to_ascii_lowercase().as_str() {
+            "black" | "dark" => OutlineStyle::Black,
             "window_theme" | "theme" | "windows_theme" => OutlineStyle::WindowTheme,
             "hidden" | "none" | "off" => OutlineStyle::Hidden,
             _ => OutlineStyle::White,
@@ -410,6 +485,7 @@ impl OutlineStyle {
     pub fn tray_label(self) -> &'static str {
         match self {
             OutlineStyle::White => "White",
+            OutlineStyle::Black => "Black",
             OutlineStyle::WindowTheme => "Window Theme",
             OutlineStyle::Hidden => "None",
         }
@@ -422,6 +498,7 @@ impl OutlineStyle {
     pub fn resolve_hex(self) -> Option<u32> {
         match self {
             OutlineStyle::White => Some(0xF6F6F3),
+            OutlineStyle::Black => Some(0x191919),
             OutlineStyle::WindowTheme => Some(window_theme_bg_hex()),
             OutlineStyle::Hidden => None,
         }
@@ -479,6 +556,17 @@ impl ToyKind {
             ToyKind::Acorn => "Acorn",
             ToyKind::SoccerBall => "Soccer Ball",
             ToyKind::Clam => "Clam",
+        }
+    }
+
+    pub fn korean_label(self) -> &'static str {
+        match self {
+            ToyKind::Yarn => "털실공",
+            ToyKind::TennisBall => "테니스공",
+            ToyKind::Apple => "사과",
+            ToyKind::Acorn => "도토리",
+            ToyKind::SoccerBall => "축구공",
+            ToyKind::Clam => "조개",
         }
     }
 
@@ -544,5 +632,143 @@ impl ToySet {
             }
         }
         set
+    }
+}
+
+/// Per-character persistent appearance & activation settings (stored per slot in `config.ini` v2).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct CharacterSlotConfig {
+    pub enabled: bool,
+    pub accessory: Accessory,
+    pub wings: bool,
+    pub outline_style: OutlineStyle,
+    pub scale: f64,
+}
+
+impl CharacterSlotConfig {
+    pub fn default_for(ch: CharacterId) -> Self {
+        match ch {
+            CharacterId::Doknyang => Self {
+                enabled: true,
+                accessory: Accessory::Eyeball,
+                wings: true,
+                outline_style: OutlineStyle::White,
+                scale: 1.20,
+            },
+            CharacterId::GaetteokBlueBell => Self {
+                enabled: true,
+                accessory: Accessory::SantaHat,
+                wings: false,
+                outline_style: OutlineStyle::WindowTheme,
+                scale: 1.00,
+            },
+            CharacterId::Gaetteok => Self {
+                enabled: true,
+                accessory: Accessory::LeafSprout,
+                wings: false,
+                outline_style: OutlineStyle::WindowTheme,
+                scale: 0.80,
+            },
+        }
+    }
+
+    /// Snaps size cleanly to 20% steps in `[0.60, 1.60]` (`60%, 80%, 100%, 120%, 140%, 160%`).
+    pub fn snap_scale(s: f64) -> f64 {
+        let steps = ((s.clamp(0.60, 1.60) / 0.20).round() as i32).clamp(3, 8);
+        steps as f64 * 0.20
+    }
+}
+
+/// Global Win32 `RegisterHotKey` pause shortcut (zero keyboard hooks!).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PauseHotkey {
+    /// Win32 modifier mask: `MOD_ALT (0x1) | MOD_CONTROL (0x2) | MOD_SHIFT (0x4) | MOD_WIN (0x8)`
+    pub modifiers: u32,
+    /// Win32 virtual-key code (`VK_*`)
+    pub vk: u32,
+}
+
+pub const HK_MOD_ALT: u32 = 0x0001;
+pub const HK_MOD_CONTROL: u32 = 0x0002;
+pub const HK_MOD_SHIFT: u32 = 0x0004;
+pub const HK_MOD_WIN: u32 = 0x0008;
+
+impl Default for PauseHotkey {
+    fn default() -> Self {
+        // Default: Ctrl + Alt + P
+        Self {
+            modifiers: HK_MOD_CONTROL | HK_MOD_ALT,
+            vk: 0x50, // 'P'
+        }
+    }
+}
+
+impl PauseHotkey {
+    pub fn vk_label(vk: u32) -> String {
+        match vk {
+            0x30..=0x39 => ((vk as u8) as char).to_string(),
+            0x41..=0x5A => ((vk as u8) as char).to_string(),
+            0x70..=0x7B => format!("F{}", vk - 0x70 + 1),
+            0x20 => "Space".to_string(),
+            0x09 => "Tab".to_string(),
+            0x0D => "Enter".to_string(),
+            0x08 => "Backspace".to_string(),
+            0x13 => "Pause".to_string(),
+            0x2D => "Insert".to_string(),
+            0x2E => "Delete".to_string(),
+            0x24 => "Home".to_string(),
+            0x23 => "End".to_string(),
+            0x21 => "PgUp".to_string(),
+            0x22 => "PgDn".to_string(),
+            0x25 => "Left".to_string(),
+            0x26 => "Up".to_string(),
+            0x27 => "Right".to_string(),
+            0x28 => "Down".to_string(),
+            0xBA => ";".to_string(),
+            0xBB => "=".to_string(),
+            0xBC => ",".to_string(),
+            0xBD => "-".to_string(),
+            0xBE => ".".to_string(),
+            0xBF => "/".to_string(),
+            0xC0 => "`".to_string(),
+            0xDB => "[".to_string(),
+            0xDC => "\\".to_string(),
+            0xDD => "]".to_string(),
+            0xDE => "'".to_string(),
+            0x60..=0x69 => format!("Num{}", vk - 0x60),
+            _ => format!("VK_{vk:02X}"),
+        }
+    }
+
+    pub fn display_label(self) -> String {
+        let mut parts: Vec<String> = Vec::with_capacity(4);
+        if (self.modifiers & HK_MOD_CONTROL) != 0 {
+            parts.push("Ctrl".to_string());
+        }
+        if (self.modifiers & HK_MOD_ALT) != 0 {
+            parts.push("Alt".to_string());
+        }
+        if (self.modifiers & HK_MOD_SHIFT) != 0 {
+            parts.push("Shift".to_string());
+        }
+        if (self.modifiers & HK_MOD_WIN) != 0 {
+            parts.push("Win".to_string());
+        }
+        parts.push(Self::vk_label(self.vk));
+        parts.join(" + ")
+    }
+
+    pub fn to_config_str(self) -> String {
+        format!("{}:{}", self.modifiers, self.vk)
+    }
+
+    pub fn from_config_str(s: &str) -> Option<Self> {
+        let (m, v) = s.trim().split_once(':')?;
+        let modifiers = m.trim().parse::<u32>().ok()? & 0x0F;
+        let vk = v.trim().parse::<u32>().ok()?;
+        if vk == 0 || vk > 0xFE {
+            return None;
+        }
+        Some(Self { modifiers, vk })
     }
 }

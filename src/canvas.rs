@@ -1,4 +1,5 @@
 use std::f64::consts::{FRAC_PI_2, PI, TAU};
+use std::rc::Rc;
 use tiny_skia::{
     Color, FillRule, LineCap, LineJoin, Mask, Paint, Path, PathBuilder, Pixmap, Stroke, Transform,
 };
@@ -48,7 +49,7 @@ struct State {
     line_width: f32,
     line_cap: LineCap,
     line_join: LineJoin,
-    clip_mask: Option<Mask>,
+    clip_mask: Option<Rc<Mask>>,
 }
 
 impl Default for State {
@@ -360,7 +361,7 @@ impl Canvas2d {
             &paint,
             FillRule::Winding,
             self.state.transform,
-            self.state.clip_mask.as_ref(),
+            self.state.clip_mask.as_deref(),
         );
     }
 
@@ -384,7 +385,7 @@ impl Canvas2d {
             &paint,
             &stroke,
             self.state.transform,
-            self.state.clip_mask.as_ref(),
+            self.state.clip_mask.as_deref(),
         );
     }
 
@@ -396,12 +397,17 @@ impl Canvas2d {
         let h = self.pixmap.height();
         match &mut self.state.clip_mask {
             Some(mask) => {
-                mask.intersect_path(&path, FillRule::Winding, true, self.state.transform);
+                Rc::make_mut(mask).intersect_path(
+                    &path,
+                    FillRule::Winding,
+                    true,
+                    self.state.transform,
+                );
             }
             None => {
                 if let Some(mut mask) = Mask::new(w, h) {
                     mask.fill_path(&path, FillRule::Winding, true, self.state.transform);
-                    self.state.clip_mask = Some(mask);
+                    self.state.clip_mask = Some(Rc::new(mask));
                 }
             }
         }

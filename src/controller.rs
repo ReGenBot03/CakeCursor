@@ -1,13 +1,19 @@
 use std::collections::VecDeque;
-use std::f64::consts::{PI, TAU};
+use std::f64::consts::{FRAC_PI_2, PI, TAU};
 
 use crate::anim_store::{BranchRules, CustomAnimPack};
 use crate::clips::{
-    meow_at, BuddyClips, ClipId, FLY_STRIDE, HERO, HIT_TIME, MEOW_DOWN, MEOW_UP, RUN_STRIDE,
-    TOY_KICK_HIT, WALK_STRIDE,
+    BuddyClips, ClipId, FLY_STRIDE, HERO, HIT_TIME, MEOW_DOWN, MEOW_UP, RUN_STRIDE, TOY_KICK_HIT,
+    WALK_STRIDE,
 };
 use crate::pose::{wrap, BLEND_ANGULAR, BLEND_CHANNELS, FootId, Pose};
 use crate::rig::ELEVATION;
+use crate::yarn::MonitorRect;
+
+/// Screen-space vertical offset (at `scale = 1.0`) from the character's ground anchor `(x, y)` up to
+/// the geometric center of its body (`chest / torso center`), so clamping body center inside monitor
+/// bounds lets half of the character peek naturally over outer edges without leaving the screen!
+pub const BODY_CENTER_Y_OFFSET: f64 = 31.5;
 
 // Exact CatCursor movement, standoff, and pre-Idle sidestepping (Stroll) constants
 const TOW: f64 = 0.026;
@@ -444,6 +450,16 @@ pub enum BuddyEvent {
 }
 
 #[derive(Clone, Copy, Debug)]
+pub struct FormationDrive {
+    pub x_px: f64,
+    pub y_px: f64,
+    pub max_speed: f64,
+    pub accel: f64,
+    pub slow_radius: f64,
+    pub walk_only: bool,
+}
+
+#[derive(Clone, Copy, Debug)]
 pub struct GripInfo {
     pub x: f64,
     pub y: f64,
@@ -532,6 +548,10 @@ struct WheelState {
     drag_vx: f64,
     drag_vz: f64,
     drag_yaw: Option<f64>,
+    target_yaw: Option<f64>,
+    pending: bool,
+    anchor_ptr: Option<(f64, f64)>,
+    settle_t: f64,
 }
 
 impl Default for WheelState {
@@ -547,6 +567,10 @@ impl Default for WheelState {
             drag_vx: 0.0,
             drag_vz: 0.0,
             drag_yaw: None,
+            target_yaw: None,
+            pending: false,
+            anchor_ptr: None,
+            settle_t: 0.0,
         }
     }
 }
@@ -707,6 +731,7 @@ pub struct BuddyController {
     spin_a: f64,
     spin_t: f64,
     spin_rate: f64,
+    eyes_phase: f64,
     hop: f64,
 
     // Idle cycling + 방안 2 Walk-to-LieSpot transition
@@ -758,6 +783,15 @@ pub struct BuddyController {
     wind_drag: f64,
     hat: HatPhysics,
     rng: u64,
+
+    // Multi-character formation & multi-monitor union body-center clamping
+    monitors: Vec<MonitorRect>,
+    multi_mode: bool,
+    is_leader: bool,
+    formation_drive: Option<FormationDrive>,
+    lying_fd_anchor: Option<(f64, f64)>,
+    shake_detect_enabled: bool,
+    last_started_shake: Option<ClipId>,
 }
 
 impl BuddyController {
@@ -835,6 +869,7 @@ impl BuddyController {
             spin_a: 0.0,
             spin_t: 0.0,
             spin_rate: 2.0 / ClipId::Loading.meta().duration.max(0.5),
+            eyes_phase: 0.0,
             hop: 0.0,
             idle_mode: ClipId::Idle,
             idle_phase: 0.0,
@@ -874,6 +909,13 @@ impl BuddyController {
             wind_drag: 0.0,
             hat: HatPhysics::default(),
             rng: 0xC4FE_BABE_9E37_79B9,
+            monitors: Vec::new(),
+            multi_mode: false,
+            is_leader: true,
+            formation_drive: None,
+            lying_fd_anchor: None,
+            shake_detect_enabled: true,
+            last_started_shake: None,
         }
     }
 
@@ -961,6 +1003,173 @@ impl BuddyController {
         self.bounds_h = h.max(200.0);
     }
 
+    pub fn seed_rng(&mut self, seed: u64) {
+        self.rng = seed ^ 0x9E37_79B9_7F4A_7C15;
+        if self.rng == 0 {
+            self.rng = 0xCAFE_BABE_1234_5678;
+        }
+        self.schedule_next_idle_switch();
+    }
+
+    pub fn set_monitors(&mut self, monitors: &[MonitorRect]) {
+        self.monitors.clear();
+        self.monitors.extend_from_slice(monitors);
+    }
+
+    fn project_body_center_in_monitors(&self, bx: f64, by: f64) -> (f64, f64, f64) {
+        if self.monitors.is_empty() {
+            return (bx, by, 0.0);
+        }
+        for m in &self.monitors {
+            if m.contains(bx, by) {
+                return (bx, by, 0.0);
+            }
+        }
+        let mut best_x = bx;
+        let mut best_y = by;
+        let mut best_d = f64::INFINITY;
+        for m in &self.monitors {
+            let cx = bx.clamp(m.left, m.right);
+            let cy = by.clamp(m.top, m.bottom);
+            let d = (bx - cx).hypot(by - cy);
+            if d < best_d {
+                best_d = d;
+                best_x = cx;
+                best_y = cy;
+            }
+        }
+        (best_x, best_y, best_d)
+    }
+
+    fn clamp_rig_to_monitors(&self, rx: f64, rz: f64) -> (f64, f64) {
+        if self.monitors.is_empty() {
+            return (rx, rz);
+        }
+        let ax = self.sx(rx);
+        let ay = self.sy(rz);
+        let by_off = BODY_CENTER_Y_OFFSET * self.scale;
+        let (px, py, dist) = self.project_body_center_in_monitors(ax, ay - by_off);
+        if dist <= 1e-6 {
+            (rx, rz)
+        } else {
+            (self.fx(px), self.fz(py + by_off))
+        }
+    }
+
+    pub fn set_multi_mode(&mut self, multi: bool) {
+        self.multi_mode = multi;
+        if !multi {
+            self.is_leader = true;
+            self.lying_fd_anchor = None;
+        }
+    }
+
+    pub fn set_is_leader(&mut self, leader: bool) {
+        self.is_leader = leader;
+        if !leader {
+            self.lying_fd_anchor = None;
+        }
+    }
+
+    pub fn set_formation_drive(&mut self, drive: Option<FormationDrive>) {
+        self.formation_drive = drive;
+        if drive.is_some() {
+            self.stroll = None;
+        }
+    }
+
+    pub fn set_shake_detect(&mut self, on: bool) {
+        self.shake_detect_enabled = on;
+        if !on {
+            self.shake.reset();
+            self.shake_info = ShakeRead::default();
+        }
+    }
+
+    pub fn poll_started_shake(&mut self) -> Option<(ClipId, f64, (f64, f64))> {
+        let clip = self.last_started_shake.take()?;
+        let len_px = self.active.map(|a| a.sh_len * self.scale).unwrap_or(40.0);
+        let anchor_px = self
+            .active
+            .and_then(|a| Some((self.sx(a.hx?), self.sy(a.hz?))))
+            .unwrap_or((self.ptr_x, self.ptr_y));
+        Some((clip, len_px, anchor_px))
+    }
+
+    pub fn trigger_sync_shake(&mut self, clip: ClipId, shake_len_px: f64, anchor_px: (f64, f64)) {
+        self.shake_info.len = shake_len_px.max(40.0);
+        self.shake_info.x = anchor_px.0;
+        self.shake_info.y = anchor_px.1;
+        self.hold_x = self.fx(anchor_px.0);
+        self.hold_z = self.fz(anchor_px.1);
+        self.fired = Some(clip);
+    }
+
+    pub fn snap_to_pos(&mut self, x_px: f64, y_px: f64, ptr_x_px: f64, ptr_y_px: f64) {
+        self.ptr_x = ptr_x_px;
+        self.ptr_y = ptr_y_px;
+        self.ptr_seen = true;
+        self.anchor_x = ptr_x_px;
+        self.anchor_y = ptr_y_px;
+        self.rx = self.fx(x_px);
+        self.rz = self.fz(y_px);
+        self.hp_x = self.fx(ptr_x_px);
+        self.hp_z = self.fz(ptr_y_px);
+        self.vx = 0.0;
+        self.vz = 0.0;
+        let dx = self.fx(ptr_x_px) - self.rx;
+        let dz = self.fz(ptr_y_px) - self.rz;
+        let aim = if dx.hypot(dz) > 4.0 {
+            dx.atan2(dz)
+        } else {
+            HERO
+        };
+        self.yaw = aim;
+        self.want = aim;
+        self.yaw_v = 0.0;
+        self.dash = None;
+        self.stroll = None;
+        self.idle_walk = None;
+        self.lying_fd_anchor = None;
+        self.active = None;
+        self.sleeping = false;
+        self.gait = Gait::Idle;
+        self.idle_mode = ClipId::Idle;
+        self.still_time = 0.0;
+        for f in &mut self.feet {
+            *f = FootState::default();
+        }
+    }
+
+    pub fn still_time(&self) -> f64 {
+        self.still_time
+    }
+
+    pub fn current_speed(&self) -> f64 {
+        self.speed
+    }
+
+    /// True instantaneous rig-unit ground speed (`|vx, vz|`) from the most recent step —
+    /// un-filtered and un-attenuated so formation followers track the ahead character's exact speed!
+    pub fn raw_speed(&self) -> f64 {
+        self.vx.hypot(self.vz)
+    }
+
+    pub fn is_busy_action(&self) -> bool {
+        self.is_dragging()
+            || self.roll_active
+            || self.wheel.pending
+            || self.punch.is_some()
+            || self.waiting.is_some()
+            || self.dash.is_some()
+            || self.active.is_some()
+    }
+
+    /// True while performing an in-place wheel scroll (vertical/horizontal wheel, NOT middle-drag).
+    pub fn is_wheel_in_place(&self) -> bool {
+        !self.wheel.drag && (self.roll_active || self.wheel.pending || self.wheel.settle_t > 0.0)
+    }
+
     pub fn set_loading(&mut self, on: bool) {
         self.loading = on;
     }
@@ -968,6 +1177,33 @@ impl BuddyController {
     #[inline]
     pub fn is_dragging(&self) -> bool {
         self.grip.map(|g| g.on).unwrap_or(false)
+    }
+
+    pub fn is_wheel_dragging(&self) -> bool {
+        self.wheel.drag
+    }
+
+    pub fn is_wheel_or_roll_active(&self) -> bool {
+        self.roll_active || self.wheel.drag || self.wheel.pending
+    }
+
+    pub fn has_nearby_toy(&self) -> bool {
+        self.nearby_toy.is_some()
+    }
+
+    pub fn is_toy_kicking(&self) -> bool {
+        self.toy_kick_active
+    }
+
+    pub fn is_idle_standing(&self) -> bool {
+        self.gait == Gait::Idle
+            && self.active.is_none()
+            && !self.sleeping
+            && !self.roll_active
+            && self.grip.is_none()
+            && self.dash.is_none()
+            && self.idle_walk.is_none()
+            && !Self::is_lying_idle(self.idle_mode)
     }
 
     /// Exact CatCursor `grab(height, dy, until)`: initiates smooth layered grip/push over live `Walk`/`Idle`!
@@ -994,6 +1230,8 @@ impl BuddyController {
         self.roll_active = false;
         self.wheel.drag = false;
         self.wheel.until = -1e9;
+        self.wheel.pending = false;
+        self.wheel.target_yaw = None;
         self.pushed = 0.0;
         self.about = false;
         self.still_time = 0.0;
@@ -1096,6 +1334,7 @@ impl BuddyController {
         self.dash = None;
         self.stroll = None;
         self.idle_walk = None;
+        self.lying_fd_anchor = None;
         self.pushed = 0.0;
         self.about = false;
         self.push_side = 0.0;
@@ -1161,19 +1400,29 @@ impl BuddyController {
         let off = |a: f64| -> f64 {
             let x = self.sx(self.fx(self.ptr_x) - D_REACH * a.sin());
             let y = self.sy(self.fz(self.ptr_y) - D_REACH * a.cos());
-            let w_term = if self.bounds_w.is_finite() {
-                (20.0 - x / self.scale)
-                    .max(x / self.scale - (self.bounds_w / self.scale - 20.0))
-                    .max(0.0)
+            if !self.monitors.is_empty() {
+                let by = y - BODY_CENTER_Y_OFFSET * self.scale;
+                let (_, _, dist) = self.project_body_center_in_monitors(x, by);
+                if dist <= 1e-6 {
+                    0.0
+                } else {
+                    0.06 * dist / self.scale + 50.0
+                }
             } else {
-                0.0
-            };
-            let h_term = if y > 60.0 * self.scale && y < self.bounds_h {
-                0.0
-            } else {
-                50.0
-            };
-            0.06 * w_term + h_term
+                let w_term = if self.bounds_w.is_finite() {
+                    (20.0 - x / self.scale)
+                        .max(x / self.scale - (self.bounds_w / self.scale - 20.0))
+                        .max(0.0)
+                } else {
+                    0.0
+                };
+                let h_term = if y > 60.0 * self.scale && y < self.bounds_h {
+                    0.0
+                } else {
+                    50.0
+                };
+                0.06 * w_term + h_term
+            }
         };
         if y0 > lo && y0 < hi && off(y0) == 0.0 {
             return y0;
@@ -1248,7 +1497,9 @@ impl BuddyController {
             }
         }
 
-        // Exact CatCursor anchor-based stir check (reliable at any polling rate 60Hz..1000Hz+)
+        // Exact CatCursor anchor-based stir check (reliable at any polling rate 60Hz..1000Hz+).
+        // While still `sleeping` (didn't cross `WAKE_PX` above), ignore micro-jitter so multi-char
+        // Leader's `lying_fd_anchor` and sleep state aren't disturbed below `WAKE_PX`!
         let need = if self.idle_mode != ClipId::Idle
             || self.toy_kick_active
             || self
@@ -1261,7 +1512,14 @@ impl BuddyController {
             2.5
         };
         let moved_from_anchor = (x - self.anchor_x).hypot(y - self.anchor_y);
-        if moved_from_anchor > need {
+        if let Some((wax, way)) = self.wheel.anchor_ptr {
+            if (x - wax).hypot(y - way) > 6.0 {
+                self.wheel.anchor_ptr = None;
+                self.wheel.settle_t = 0.0;
+            }
+        }
+        if !self.sleeping && moved_from_anchor > need {
+            self.wheel.settle_t = 0.0;
             self.anchor_x = x;
             self.anchor_y = y;
             self.still_time = 0.0;
@@ -1269,6 +1527,7 @@ impl BuddyController {
             self.idle_rest_timer = 0.0;
             self.stroll = None;
             self.idle_walk = None;
+            self.lying_fd_anchor = None;
             if self.loading_pose_active {
                 self.loading_pose_active = false;
                 self.idle_mode = ClipId::Idle;
@@ -1293,8 +1552,8 @@ impl BuddyController {
             }
         }
 
-        // Exact CatCursor shake recognizer & judge (skip while gripping, middle-drag rolling, or teleporting)
-        if !jump && !self.is_dragging() && !self.wheel.drag {
+        // Exact CatCursor shake recognizer & judge (skip while gripping, middle-drag rolling, teleporting, or follower)
+        if self.shake_detect_enabled && !jump && !self.is_dragging() && !self.wheel.drag {
             if self.shake.add(x, y, t) {
                 self.judge(t);
             }
@@ -1307,24 +1566,6 @@ impl BuddyController {
             clip,
             ClipId::GentleSpin | ClipId::ButtWiggle | ClipId::BellyFlutter
         )
-    }
-
-    #[inline]
-    fn is_stationary_active(&self) -> bool {
-        self.sleeping
-            || self.toy_kick_active
-            || self.idle_mode != ClipId::Idle
-            || self
-                .active
-                .map(|a| {
-                    matches!(
-                        a.clip,
-                        ClipId::SpinFall
-                            | ClipId::IdleStretch
-                            | ClipId::IdleScratch
-                    ) || Self::is_shake_gently(a.clip)
-                })
-                .unwrap_or(false)
     }
 
     fn judge(&mut self, t: f64) {
@@ -1398,6 +1639,7 @@ impl BuddyController {
     /// Fast athletic kick when clicking around the outer rim (`20px`) of a desktop ball!
     pub fn on_rim_kick(&mut self) {
         if self.is_dragging()
+            || self.wheel.drag
             || self
                 .active
                 .map(|a| a.clip == ClipId::SpinFall && !a.demo)
@@ -1436,8 +1678,11 @@ impl BuddyController {
         self.loading_pose_active = false;
         self.toy_kick_active = false;
         self.idle_walk = None;
+        self.lying_fd_anchor = None;
         self.roll_active = false;
         self.wheel.until = -1e9;
+        self.wheel.pending = false;
+        self.wheel.target_yaw = None;
         self.idle_mode = ClipId::Idle;
         self.active = None;
         if was_special {
@@ -1475,19 +1720,39 @@ impl BuddyController {
         }
     }
 
-    /// Exact CatCursor `scroll(dx, dy, t_ms)`: accumulates wheel speed, sets forward (`+1`) / reverse (`-1`)
-    /// spin direction keeping current 3/4 view (or smoothly strolling to 65° side profile if stationary)!
+    /// Wheel scroll (`dx, dy, t_ms`):
+    /// - Vertical scroll (`|dy| >= |dx|`): ALWAYS turns to face the user (`yaw = 0.0`) first, then rolls.
+    /// - Horizontal scroll (`|dx| > |dy|`): ALWAYS turns to face screen-right (`yaw = +PI/2`) first, then rolls.
     pub fn on_wheel(&mut self, dx: f64, dy: f64, t_ms: f64) {
-        // Ignore accidental scroll-encoder micro-notches caused by pressing/dragging the physical scroll wheel!
-        if self.wheel.drag {
+        // Ignore wheel ticks during middle-drag, desktop/toy drag, active punch/kick, or SpinFall
+        // so `wheel.pending` never lingers and fires a delayed ghost Roll seconds later!
+        if self.wheel.drag
+            || self.is_dragging()
+            || self.punch.is_some()
+            || self.waiting.is_some()
+            || self
+                .active
+                .map(|a| matches!(a.clip, ClipId::SpinFall | ClipId::RimKick) && !a.demo)
+                .unwrap_or(false)
+        {
             return;
         }
-        let d = if dy.abs() >= dx.abs() { dy } else { dx };
+        let is_vertical = dy.abs() >= dx.abs();
+        let d = if is_vertical { dy } else { dx };
         if d == 0.0 || !d.is_finite() {
             return;
         }
+        self.idle_rest_timer = 0.0;
         self.wheel.d += d.clamp(-600.0, 600.0);
         self.wheel.dir = d.signum();
+        self.wheel.target_yaw = Some(if is_vertical { 0.0 } else { FRAC_PI_2 });
+        if !self.roll_active && !self.wheel.pending {
+            self.wheel.anchor_ptr = Some((self.ptr_x, self.ptr_y));
+        }
+        self.wheel.settle_t = 0.0;
+        if !self.roll_active {
+            self.wheel.pending = true;
+        }
         let base_t = if t_ms.is_finite() {
             t_ms.max(self.clock_ms)
         } else {
@@ -1503,6 +1768,10 @@ impl BuddyController {
         }
         let dist = dir_dx.hypot(dir_dy);
         self.wheel.drag = true;
+        self.wheel.pending = false;
+        self.wheel.target_yaw = None;
+        self.wheel.anchor_ptr = None;
+        self.wheel.settle_t = 0.0;
         self.wheel.dir = 1.0;
         self.wheel.drag_dist += dist.min(600.0);
         if dist >= 1.0 {
@@ -1560,9 +1829,12 @@ impl BuddyController {
         self.load_until = -1e9;
         self.toy_kick_active = false;
         self.idle_walk = None;
+        self.lying_fd_anchor = None;
         self.roll_active = false;
         self.wheel.drag = false;
         self.wheel.until = -1e9;
+        self.wheel.pending = false;
+        self.wheel.target_yaw = None;
         self.wheel.demo = -1e9;
         self.grip = None;
         self.toy_push_target = None;
@@ -1651,7 +1923,7 @@ impl BuddyController {
             far: 0.0,
             turn_to: match clip {
                 ClipId::BellyFlutter => Some(0.0),
-                ClipId::LieSide => Some(-0.46),
+                ClipId::LieSide | ClipId::SnowAngel => Some(-0.46),
                 _ => None,
             },
         });
@@ -1671,12 +1943,13 @@ impl BuddyController {
     }
 
     fn pick_idle_variety_clip(&mut self) -> ClipId {
-        const POOL: [ClipId; 5] = [
+        const POOL: [ClipId; 6] = [
             ClipId::IdleSitTilt,
             ClipId::IdleHugKnees,
             ClipId::LieSide,
             ClipId::IdleProneKick,
             ClipId::IdleSitNod,
+            ClipId::SnowAngel,
         ];
         let mut weights = self.rules.idle_weights;
         let cur_idx = POOL.iter().position(|&c| c == self.idle_mode);
@@ -1712,7 +1985,10 @@ impl BuddyController {
 
     #[inline]
     fn is_lying_idle(clip: ClipId) -> bool {
-        matches!(clip, ClipId::LieSide | ClipId::IdleProneKick | ClipId::Sleep)
+        matches!(
+            clip,
+            ClipId::LieSide | ClipId::SnowAngel | ClipId::IdleProneKick | ClipId::Sleep
+        )
     }
 
     fn schedule_next_idle_switch(&mut self) {
@@ -1726,15 +2002,56 @@ impl BuddyController {
     /// - Lying poses (`LieSide` / `IdleProneKick`) walk slightly further upper-right to their exact
     ///   cleared spot so the character walks there on foot and lies down IN-PLACE without sliding!
     fn spot_for_idle_clip(&self, clip: ClipId) -> (f64, f64, f64) {
+        if self.multi_mode && !self.is_leader {
+            // Rear followers stay centered at their own formation vertex so they never wander into
+            // another character's space! (Multi-mode Leader uses the same walk-to-lie-spot as 1-char!)
+            let (x0, z0) = if let Some(fd) = self.formation_drive {
+                (self.fx(fd.x_px), self.fz(fd.y_px))
+            } else {
+                (self.rx, self.rz)
+            };
+            let (x, z) = self.clamp_rig_to_monitors(x0, z0);
+            let tyaw = match clip {
+                ClipId::LieSide | ClipId::SnowAngel | ClipId::Sleep => -0.46_f64,
+                _ => {
+                    let dx = self.fx(self.ptr_x) - x;
+                    let dz = self.fz(self.ptr_y) - z;
+                    if dx.hypot(dz) > 6.0 {
+                        dx.atan2(dz)
+                    } else {
+                        HERO
+                    }
+                }
+            };
+            return (x, z, tyaw);
+        }
+
         let px = self.fx(self.ptr_x);
         let pz = self.fz(self.ptr_y);
-        let base_yaw = self.rest_yaw();
-        let bx = px - D_REACH * base_yaw.sin();
-        let bz = pz - D_REACH * base_yaw.cos();
+        let (bx, bz, base_yaw) = if self.multi_mode {
+            if let Some(fd) = self.formation_drive {
+                let fx = self.fx(fd.x_px);
+                let fz = self.fz(fd.y_px);
+                let dx = px - fx;
+                let dz = pz - fz;
+                let yaw = if dx.hypot(dz) > 6.0 {
+                    dx.atan2(dz)
+                } else {
+                    HERO
+                };
+                (fx, fz, yaw)
+            } else {
+                let y = self.rest_yaw();
+                (px - D_REACH * y.sin(), pz - D_REACH * y.cos(), y)
+            }
+        } else {
+            let y = self.rest_yaw();
+            (px - D_REACH * y.sin(), pz - D_REACH * y.cos(), y)
+        };
 
         let (raw_x, raw_z, tyaw, min_clear) = match clip {
-            ClipId::LieSide | ClipId::Sleep => {
-                // Exact world displacement matching the cleared upper-right LieSide / side-lying Sleep spot!
+            ClipId::LieSide | ClipId::SnowAngel | ClipId::Sleep => {
+                // Exact world displacement matching the cleared upper-right LieSide / SnowAngel / Sleep spot!
                 let lyaw = -0.46_f64;
                 let (sy, cy) = lyaw.sin_cos();
                 let dx_loc = 29.8_f64;
@@ -1752,29 +2069,57 @@ impl BuddyController {
                 let wz = -dx_loc * sy + dz_loc * cy;
                 (bx + wx, bz + wz, base_yaw, 60.0)
             }
-            _ => return (bx, bz, base_yaw),
+            _ => {
+                let (rx, rz) = self.clamp_rig_to_monitors(bx, bz);
+                return (rx, rz, base_yaw);
+            }
         };
 
-        let mx = 52.0;
-        let mz = 58.0 / self.se;
-        let max_x = (self.fx(self.bounds_w) - mx).max(mx);
-        let max_z = (self.fz(self.bounds_h) - mz).max(mz);
-        let mut x = raw_x.clamp(mx, max_x);
-        let mut z = raw_z.clamp(mz, max_z);
+        let (mut x, mut z) = if !self.monitors.is_empty() {
+            self.clamp_rig_to_monitors(raw_x, raw_z)
+        } else {
+            let mx = 52.0;
+            let mz = 58.0 / self.se;
+            let max_rx = (self.fx(self.bounds_w) - mx).max(mx);
+            let max_rz = (self.fz(self.bounds_h) - mz).max(mz);
+            (raw_x.clamp(mx, max_rx), raw_z.clamp(mz, max_rz))
+        };
 
-        // If clamping near a monitor edge pulled the spot too close to the cursor, nudge away toward screen center
+        // If clamping near an outer monitor edge pulled the spot too close to the cursor,
+        // ALWAYS nudge away toward the active monitor center (never back into the outer wall!)
         let cd = (x - px).hypot(z - pz);
         if cd < min_clear {
-            let cx = self.fx(self.bounds_w * 0.5);
-            let cz = self.fz(self.bounds_h * 0.5);
-            let (ux, uz) = if cd > 1.0 {
+            let (cx, cz) = if let Some(m) = self
+                .monitors
+                .iter()
+                .find(|m| m.contains(self.ptr_x, self.ptr_y))
+                .or_else(|| self.monitors.first())
+            {
+                let (mcx, mcy) = m.center();
+                (self.fx(mcx), self.fz(mcy))
+            } else {
+                (self.fx(self.bounds_w) * 0.5, self.fz(self.bounds_h) * 0.5)
+            };
+            let dl = (cx - px).hypot(cz - pz);
+            let (ux, uz) = if dl > 1.0 {
+                ((cx - px) / dl, (cz - pz) / dl)
+            } else if cd > 1.0 {
                 ((x - px) / cd, (z - pz) / cd)
             } else {
-                let dl = (cx - px).hypot(cz - pz).max(1.0);
-                ((cx - px) / dl, (cz - pz) / dl)
+                (1.0, 0.0)
             };
-            x = (px + ux * min_clear).clamp(mx, max_x);
-            z = (pz + uz * min_clear).clamp(mz, max_z);
+            let nx = px + ux * min_clear;
+            let nz = pz + uz * min_clear;
+            if !self.monitors.is_empty() {
+                let (rx, rz) = self.clamp_rig_to_monitors(nx, nz);
+                x = rx;
+                z = rz;
+            } else {
+                let mx = 52.0;
+                let mz = 58.0 / self.se;
+                x = nx.clamp(mx, (self.fx(self.bounds_w) - mx).max(mx));
+                z = nz.clamp(mz, (self.fz(self.bounds_h) - mz).max(mz));
+            }
         }
         (x, z, tyaw)
     }
@@ -1823,6 +2168,9 @@ impl BuddyController {
         let need_walk = dist > 7.5 || (Self::is_lying_idle(next_clip) && ang_err > 0.14);
 
         if need_walk {
+            if self.multi_mode && self.is_leader {
+                self.lying_fd_anchor = self.formation_drive.map(|fd| (fd.x_px, fd.y_px));
+            }
             let wait = if was_lying {
                 0.30
             } else if was_sitting {
@@ -1845,6 +2193,13 @@ impl BuddyController {
                 turning: dist <= 7.5,
             });
         } else {
+            if self.multi_mode && self.is_leader {
+                if Self::is_lying_idle(next_clip) {
+                    self.lying_fd_anchor = self.formation_drive.map(|fd| (fd.x_px, fd.y_px));
+                } else {
+                    self.lying_fd_anchor = None;
+                }
+            }
             self.idle_walk = None;
             self.enter_idle_clip_in_place(next_clip);
         }
@@ -1856,10 +2211,200 @@ impl BuddyController {
         (self.sx(rx), self.sy(rz), yaw)
     }
 
+    /// Unconditionally stable substepped critically-damped yaw spring (`h <= 0.005s`),
+    /// preventing explicit-Euler oscillation (`1 - 2*wn*dt < 0`) during `idle_walk` & `ToyKick`!
+    fn step_yaw_spring(&mut self, dt: f64, wn: f64, max_v: f64) {
+        let n_sub = ((dt / 0.005).ceil() as usize).max(1);
+        let h = dt / n_sub as f64;
+        for _ in 0..n_sub {
+            let mut e = wrap(self.want - self.yaw);
+            if e.abs() > 2.6 && self.turn_sign == 0.0 {
+                self.turn_sign = if self.yaw.sin() > 0.0 { -1.0 } else { 1.0 };
+            }
+            if e.abs() > 2.4 && self.turn_sign != 0.0 && sign_nz(e) != self.turn_sign {
+                e += TAU * self.turn_sign;
+            } else {
+                self.turn_sign = if e.abs() > 0.6 { sign_nz(e) } else { 0.0 };
+            }
+            let a = wn * wn * e - 2.0 * wn * self.yaw_v;
+            self.yaw_v = (self.yaw_v + a * h).clamp(-max_v, max_v);
+            self.yaw = wrap(self.yaw + self.yaw_v * h);
+        }
+    }
+
     /// Exact CatCursor `move_root`: unlimited-speed exponential tow at `D_REACH = 41.8`,
     /// pointer-velocity look-ahead turning, gentle push-back/sidestep inside `D_REACH`,
     /// and circular sideways orbit (`stroll`) around the cursor before Idle!
     fn move_root(&mut self, h: f64, target_h: (f64, f64), vp: (f64, f64)) {
+        // Non-drag wheel scroll: rotate facing direction STRICTLY IN-PLACE (zero position drift!)
+        // while cursor stays still, and smoothly turn back in-place during `wheel.settle_t`!
+        let wheel_in_place = self.is_wheel_in_place();
+        let wheel_still_in_place = wheel_in_place
+            && self
+                .wheel
+                .anchor_ptr
+                .map(|(ax, ay)| (self.ptr_x - ax).hypot(self.ptr_y - ay) <= 6.0)
+                .unwrap_or(self.wheel.settle_t > 0.0);
+        if wheel_still_in_place {
+            if let Some(wyaw) = (self.roll_active || self.wheel.pending)
+                .then_some(self.wheel.target_yaw)
+                .flatten()
+            {
+                self.want = wyaw;
+            } else {
+                let cx = self.fx(self.ptr_x) - self.rx;
+                let cz = self.fz(self.ptr_y) - self.rz;
+                if cx.hypot(cz) > 6.0 {
+                    self.want = cx.atan2(cz);
+                }
+            }
+            let turn_wn = TURN_WN * 1.15;
+            let turn_max = TURN_MAX * 1.15;
+            let mut e = wrap(self.want - self.yaw);
+            if e.abs() > 2.6 && self.turn_sign == 0.0 {
+                self.turn_sign = if self.yaw.sin() > 0.0 { -1.0 } else { 1.0 };
+            }
+            if e.abs() > 2.4 && self.turn_sign != 0.0 && sign_nz(e) != self.turn_sign {
+                e += TAU * self.turn_sign;
+            } else {
+                self.turn_sign = if e.abs() > 0.6 { sign_nz(e) } else { 0.0 };
+            }
+            let a = turn_wn * turn_wn * e - 2.0 * turn_wn * self.yaw_v;
+            self.yaw_v = (self.yaw_v + a * h).clamp(-turn_max, turn_max);
+            self.yaw = wrap(self.yaw + self.yaw_v * h);
+            self.dash = None;
+            self.vx = 0.0;
+            self.vz = 0.0;
+            return;
+        }
+
+        if let Some(fd) = self.formation_drive {
+            let ftx = self.fx(fd.x_px);
+            let ftz = self.fz(fd.y_px);
+            let gx = ftx - self.rx;
+            let gz = ftz - self.rz;
+            let gd = gx.hypot(gz);
+
+            if let Some(dyaw) = self.wheel.drag.then_some(self.wheel.drag_yaw).flatten() {
+                self.want = dyaw;
+            } else if let Some(wyaw) = (self.roll_active || self.wheel.pending)
+                .then_some(self.wheel.target_yaw)
+                .flatten()
+            {
+                self.want = wyaw;
+            } else if gd > 3.0 {
+                self.want = gx.atan2(gz);
+            } else {
+                let cx = self.fx(self.ptr_x) - self.rx;
+                let cz = self.fz(self.ptr_y) - self.rz;
+                if cx.hypot(cz) > 6.0 {
+                    self.want = cx.atan2(cz);
+                }
+            }
+
+            let turn_wn = if self.wheel.pending {
+                TURN_WN * 1.15
+            } else if fd.walk_only {
+                TURN_WN * 0.62
+            } else {
+                TURN_WN * 0.85
+            };
+            let turn_max = if self.wheel.pending {
+                TURN_MAX * 1.15
+            } else if fd.walk_only {
+                TURN_MAX * 0.60
+            } else {
+                TURN_MAX * 0.85
+            };
+            let mut e = wrap(self.want - self.yaw);
+            if e.abs() > 2.6 && self.turn_sign == 0.0 {
+                self.turn_sign = if self.yaw.sin() > 0.0 { -1.0 } else { 1.0 };
+            }
+            if e.abs() > 2.4 && self.turn_sign != 0.0 && sign_nz(e) != self.turn_sign {
+                e += TAU * self.turn_sign;
+            } else {
+                self.turn_sign = if e.abs() > 0.6 { sign_nz(e) } else { 0.0 };
+            }
+            let a = turn_wn * turn_wn * e - 2.0 * turn_wn * self.yaw_v;
+            self.yaw_v = (self.yaw_v + a * h).clamp(-turn_max, turn_max);
+            self.yaw = wrap(self.yaw + self.yaw_v * h);
+
+            let ox = self.rx;
+            let oz = self.rz;
+            let max_spd = fd.max_speed.max(24.0);
+            if !fd.walk_only {
+                // CatCursor-identical responsive exponential tow capped strictly by `max_spd`:
+                // ZERO accel lag, ZERO slow_radius throttling, and ZERO heading-alignment slowdown
+                // during active chase so followers run/fly right at 98% (moving) -> 95% (0.5s stop)
+                // of the character directly ahead at ANY cursor speed!
+                let step_d = if gd <= 0.6 {
+                    gd
+                } else {
+                    let nx = (gd * (-h / 0.014).exp()).min(10.0);
+                    (gd - nx).min(max_spd * h)
+                };
+                if gd > 1e-6 {
+                    self.rx += gx / gd * step_d;
+                    self.rz += gz / gd * step_d;
+                }
+            } else {
+                let (dvx, dvz) = if gd <= 1.2 {
+                    (0.0, 0.0)
+                } else {
+                    let ramp = (gd / fd.slow_radius.max(12.0)).clamp(0.0, 1.0);
+                    // Only gate forward speed on heading alignment when comfortably away from target (`gd > 6.0`),
+                    // so final 1..6 rig units NEVER stall or deadlock before Idle!
+                    let align = if gd <= 6.0 {
+                        1.0
+                    } else {
+                        ss(-0.20, 0.55, wrap(self.want - self.yaw).cos())
+                    };
+                    let min_creep = 32.0 * ss(1.0, 4.5, gd) * align;
+                    let spd = (max_spd * ramp * align).max(min_creep);
+                    (gx / gd * spd, gz / gd * spd)
+                };
+
+                let ddx = dvx - self.vx;
+                let ddz = dvz - self.vz;
+                let ddl = ddx.hypot(ddz);
+                let max_dv = fd.accel.max(80.0) * h;
+                let mut nvx = if ddl > max_dv {
+                    self.vx + ddx / ddl * max_dv
+                } else {
+                    dvx
+                };
+                let mut nvz = if ddl > max_dv {
+                    self.vz + ddz / ddl * max_dv
+                } else {
+                    dvz
+                };
+                let nspd = nvx.hypot(nvz);
+                if nspd > max_spd {
+                    let k = max_spd / nspd;
+                    nvx *= k;
+                    nvz *= k;
+                }
+
+                let step_x = nvx * h;
+                let step_z = nvz * h;
+                let step_l = step_x.hypot(step_z);
+                if gd > 0.0 && step_l >= gd && dvx.hypot(dvz) <= nspd + 5.0 {
+                    self.rx = ftx;
+                    self.rz = ftz;
+                } else {
+                    self.rx += step_x;
+                    self.rz += step_z;
+                }
+            }
+            self.dash = None;
+            let (cx, cz) = self.clamp_rig_to_monitors(self.rx, self.rz);
+            self.rx = cx;
+            self.rz = cz;
+            self.vx = (self.rx - ox) / h;
+            self.vz = (self.rz - oz) / h;
+            return;
+        }
+
         let mut dx = target_h.0 - self.rx;
         let mut dz = target_h.1 - self.rz;
         let mut d = dx.hypot(dz).max(1e-6);
@@ -1890,6 +2435,11 @@ impl BuddyController {
 
         if let Some(dyaw) = self.wheel.drag.then_some(self.wheel.drag_yaw).flatten() {
             self.want = dyaw;
+        } else if let Some(wyaw) = (self.roll_active || self.wheel.pending)
+            .then_some(self.wheel.target_yaw)
+            .flatten()
+        {
+            self.want = wyaw;
         } else if let Some(st) = self.stroll {
             self.want = wrap(self.want + wrap(st.to - self.want).clamp(-st.w * h, st.w * h));
         } else if self.grip.map(|g| g.on).unwrap_or(false) {
@@ -1902,6 +2452,16 @@ impl BuddyController {
             self.want = ax.atan2(az);
         }
 
+        let turn_wn = if self.wheel.pending {
+            TURN_WN * 1.15
+        } else {
+            TURN_WN
+        };
+        let turn_max = if self.wheel.pending {
+            TURN_MAX * 1.15
+        } else {
+            TURN_MAX
+        };
         let mut e = wrap(self.want - self.yaw);
         if e.abs() > 2.6 && self.turn_sign == 0.0 {
             self.turn_sign = if self.yaw.sin() > 0.0 { -1.0 } else { 1.0 };
@@ -1911,8 +2471,8 @@ impl BuddyController {
         } else {
             self.turn_sign = if e.abs() > 0.6 { sign_nz(e) } else { 0.0 };
         }
-        let a = TURN_WN * TURN_WN * e - 2.0 * TURN_WN * self.yaw_v;
-        self.yaw_v = (self.yaw_v + a * h).clamp(-TURN_MAX, TURN_MAX);
+        let a = turn_wn * turn_wn * e - 2.0 * turn_wn * self.yaw_v;
+        self.yaw_v = (self.yaw_v + a * h).clamp(-turn_max, turn_max);
         self.yaw = wrap(self.yaw + self.yaw_v * h);
 
         let is_toy_push = self.grip.map(|g| g.on && g.h > 4.0).unwrap_or(false);
@@ -1948,7 +2508,7 @@ impl BuddyController {
             self.dash = None;
         }
 
-        if self.stroll.is_none() && self.dash.is_none() {
+        if self.stroll.is_none() && self.dash.is_none() && !wheel_in_place {
             dx = target_h.0 - self.rx;
             dz = target_h.1 - self.rz;
             d = dx.hypot(dz).max(1e-6);
@@ -2002,6 +2562,9 @@ impl BuddyController {
                 }
             }
         }
+        let (cx, cz) = self.clamp_rig_to_monitors(self.rx, self.rz);
+        self.rx = cx;
+        self.rz = cz;
         self.vx = (self.rx - ox) / h;
         self.vz = (self.rz - oz) / h;
     }
@@ -2453,7 +3016,8 @@ impl BuddyController {
         }
         if now_ms - self.last_shake_t > QUIET * 1000.0
             && now_ms > self.cool_until
-            && !self.is_stationary_active()
+            && !self.sleeping
+            && self.active.is_none()
         {
             self.armed = true;
             self.block_soft = false;
@@ -2467,6 +3031,8 @@ impl BuddyController {
                 self.sleeping = false;
                 self.loading_pose_active = false;
                 self.stroll = None;
+                self.idle_walk = None;
+                self.lying_fd_anchor = None;
                 self.dash = None;
                 self.toy_kick_active = false;
                 self.toy_kick_phase = 0.0;
@@ -2476,13 +3042,15 @@ impl BuddyController {
                 self.waiting = None;
                 self.grip = None;
                 self.roll_active = false;
+                self.wheel.pending = false;
+                self.wheel.target_yaw = None;
                 self.idle_mode = ClipId::Idle;
-                let hx = if self.hold > 0.0 {
+                let hx = if self.hold > 0.0 || !self.shake_detect_enabled {
                     self.hold_x
                 } else {
                     self.fx(self.ptr_x)
                 };
-                let hz = if self.hold > 0.0 {
+                let hz = if self.hold > 0.0 || !self.shake_detect_enabled {
                     self.hold_z
                 } else {
                     self.fz(self.ptr_y)
@@ -2493,6 +3061,7 @@ impl BuddyController {
                     40.0
                 });
                 let blend_in = if Self::is_shake_gently(n) { 0.22 } else { 0.12 };
+                self.last_started_shake = Some(n);
                 self.start_one_shot(n, None, false, blend_in);
                 if let Some(act) = self.active.as_mut() {
                     act.hx = Some(hx);
@@ -2566,6 +3135,7 @@ impl BuddyController {
         }
 
         // 1. Exact CatCursor scrolling & middle-drag Roll state machine
+        self.wheel.settle_t = (self.wheel.settle_t - dt).max(0.0);
         let target_wheel_rate = if self.wheel.drag {
             self.wheel.drag_dist / dt
         } else if now_ms < self.wheel.demo {
@@ -2574,7 +3144,13 @@ impl BuddyController {
             self.wheel.d.abs() / dt
         };
         let rate_tau = if self.wheel.drag { 0.09 } else { 0.14 };
-        self.wheel.rate += (target_wheel_rate - self.wheel.rate) * (1.0 - (-dt / rate_tau).exp());
+        if self.wheel.pending && target_wheel_rate <= 0.0 {
+            // Preserve initial flick impulse while turning toward target yaw before Roll starts
+            self.wheel.rate = self.wheel.rate.max(ROLL_PX_MIN);
+        } else {
+            self.wheel.rate +=
+                (target_wheel_rate - self.wheel.rate) * (1.0 - (-dt / rate_tau).exp());
+        }
         self.wheel.d = 0.0;
         self.wheel.drag_dist = 0.0;
         let rolling = self.wheel.drag || now_ms < self.wheel.until;
@@ -2583,13 +3159,18 @@ impl BuddyController {
             .active
             .map(|a| a.clip == ClipId::SpinFall)
             .unwrap_or(false);
-        if rolling
+        if (rolling || self.wheel.pending)
             && !self.roll_active
             && !spinfall_active
             && self.punch.is_none()
             && self.waiting.is_none()
             && self.grip.is_none()
         {
+            let was_special = self.sleeping
+                || self.loading_pose_active
+                || self.toy_kick_active
+                || self.idle_mode != ClipId::Idle
+                || self.active.is_some();
             self.stroll = None;
             self.idle_walk = None;
             self.sleeping = false;
@@ -2597,20 +3178,32 @@ impl BuddyController {
             self.toy_kick_active = false;
             self.idle_mode = ClipId::Idle;
             self.active = None;
-            self.roll_active = true;
-            self.roll_phase = 0.0;
-            self.roll_sum = 0.0;
-            self.roll_v = 0.0;
-            self.start_blend(0.15);
-            if !self.wheel.drag {
-                // Exact CatCursor 65° side-profile stroll when wheel-rolling from standstill!
-                let side = 65.0 * PI / 180.0 * if self.yaw.sin() > 0.0 { 1.0 } else { -1.0 };
-                if self.dash.is_none() && self.speed < WALK_ON {
-                    self.stroll = Some(Stroll {
-                        to: side,
-                        w: 260.0 / D_REACH,
-                    });
+            self.still_time = 0.0;
+            if was_special {
+                self.start_blend(0.14);
+            }
+
+            // Vertical wheel -> face user (`yaw = 0.0`) first; Horizontal wheel -> face right (`yaw = +PI/2`) first!
+            let need_turn = if !self.wheel.drag {
+                if let Some(tyaw) = self.wheel.target_yaw {
+                    wrap(tyaw - self.yaw).abs() > 0.10
+                } else {
+                    false
                 }
+            } else {
+                false
+            };
+
+            if need_turn {
+                self.wheel.pending = true;
+                self.wheel.until = self.wheel.until.max(now_ms + ROLL_QUIET * 1000.0);
+            } else {
+                self.wheel.pending = false;
+                self.roll_active = true;
+                self.roll_phase = 0.0;
+                self.roll_sum = 0.0;
+                self.roll_v = 0.0;
+                self.start_blend(0.14);
             }
         }
 
@@ -2654,6 +3247,17 @@ impl BuddyController {
                 self.roll_phase = ROLL_UP;
                 self.roll_v = 0.0;
                 self.roll_sum = 0.0;
+                self.wheel.pending = false;
+                self.wheel.target_yaw = None;
+                self.wheel.anchor_ptr = None;
+                if !self.wheel.drag {
+                    self.wheel.settle_t = 0.35;
+                    let dx = self.fx(self.ptr_x) - self.rx;
+                    let dz = self.fz(self.ptr_y) - self.rz;
+                    if dx.hypot(dz) > 6.0 {
+                        self.want = dx.atan2(dz);
+                    }
+                }
                 self.anchor_x = self.ptr_x;
                 self.anchor_y = self.ptr_y;
                 self.start_blend(0.26);
@@ -2738,11 +3342,16 @@ impl BuddyController {
             && (self.nearby_toy.is_none() || is_load);
 
         if resting
+            && self.formation_drive.is_none()
             && self.stroll.is_none()
+            && self.wheel.settle_t <= 0.0
             && self.still_time > if is_load { 0.2 } else { FACE_AFTER }
         {
             let y = self.rest_yaw();
-            if wrap(y - self.yaw).abs() > 0.25 {
+            let tx = self.fx(self.ptr_x) - D_REACH * y.sin();
+            let tz = self.fz(self.ptr_y) - D_REACH * y.cos();
+            let spot_err = (tx - self.rx).hypot(tz - self.rz);
+            if wrap(y - self.yaw).abs() > 0.25 || spot_err > 10.0 {
                 self.stroll = Some(Stroll {
                     to: y,
                     w: 95.0 / D_REACH,
@@ -2750,8 +3359,54 @@ impl BuddyController {
             }
         }
         if let Some(st) = self.stroll {
-            if wrap(st.to - self.yaw).abs() < 0.03 || self.punch.is_some() || (!resting && !self.roll_active) {
+            let tx = self.fx(self.ptr_x) - D_REACH * st.to.sin();
+            let tz = self.fz(self.ptr_y) - D_REACH * st.to.cos();
+            let spot_err = (tx - self.rx).hypot(tz - self.rz);
+            if (wrap(st.to - self.yaw).abs() < 0.03 && spot_err < 5.0)
+                || self.punch.is_some()
+                || (!resting && !self.roll_active)
+            {
                 self.stroll = None;
+            }
+        }
+
+        // If a formation spot moves away while this character is seated/lying/sleeping, smoothly stand up
+        // and walk to the new spot instead of staying frozen or teleporting!
+        // Exception: Multi-char Leader intentionally walks off its triangle vertex for `LieSide` / `Sleep`
+        // / `IdleProneKick`, so only wake Leader if `fd` itself moved (mouse moved / new triangle)!
+        if let Some(fd) = self.formation_drive {
+            if self.toy_kick_active {
+                // Never let formation drive interrupt or reset an active in-place ToyKick!
+            } else {
+                let leader_off_spot_idle = self.is_leader
+                    && (self.idle_walk.is_some()
+                        || Self::is_lying_idle(self.idle_mode)
+                        || self.sleeping);
+                let fd_moved = self
+                    .lying_fd_anchor
+                    .map(|(ax, ay)| (fd.x_px - ax).hypot(fd.y_px - ay) > 6.0)
+                    .unwrap_or(true);
+                if !(leader_off_spot_idle && !fd_moved) {
+                    self.lying_fd_anchor = None;
+                    let gd = (self.fx(fd.x_px) - self.rx).hypot(self.fz(fd.y_px) - self.rz);
+                    if gd > 6.0 && self.active.is_none() {
+                        if self.idle_mode != ClipId::Idle {
+                            self.idle_mode = ClipId::Idle;
+                            self.idle_phase = 0.0;
+                            self.idle_since_move = 0.0;
+                            self.start_blend(0.24);
+                        }
+                        if self.sleeping {
+                            self.sleeping = false;
+                            self.idle_since_move = 0.0;
+                            self.start_blend(0.28);
+                        }
+                    }
+                    if gd > 5.0 {
+                        self.still_time = 0.0;
+                        self.idle_since_move = 0.0;
+                    }
+                }
             }
         }
 
@@ -2781,10 +3436,7 @@ impl BuddyController {
                         self.idle_walk = Some(iw);
                     } else {
                         self.want = dx.atan2(dz);
-                        let e = wrap(self.want - self.yaw);
-                        let a = TURN_WN * TURN_WN * e - 2.0 * TURN_WN * self.yaw_v;
-                        self.yaw_v = (self.yaw_v + a * dt).clamp(-TURN_MAX, TURN_MAX);
-                        self.yaw = wrap(self.yaw + self.yaw_v * dt);
+                        self.step_yaw_spring(dt, TURN_WN * 0.72, TURN_MAX * 0.72);
 
                         let align = ss(-0.15, 0.65, wrap(self.want - self.yaw).cos());
                         let base_spd = mix(34.0, 86.0, ss(3.0, 16.0, d)) * align;
@@ -2802,11 +3454,7 @@ impl BuddyController {
                     self.vx = 0.0;
                     self.vz = 0.0;
                     self.want = iw.yaw;
-                    let e = wrap(self.want - self.yaw);
-                    let wn = TURN_WN * 0.68;
-                    let a = wn * wn * e - 2.0 * wn * self.yaw_v;
-                    self.yaw_v = (self.yaw_v + a * dt).clamp(-TURN_MAX * 0.65, TURN_MAX * 0.65);
-                    self.yaw = wrap(self.yaw + self.yaw_v * dt);
+                    self.step_yaw_spring(dt, TURN_WN * 0.68, TURN_MAX * 0.65);
                     if wrap(iw.yaw - self.yaw).abs() < 0.06 && self.yaw_v.abs() < 0.65 {
                         self.yaw = iw.yaw;
                         self.yaw_v = 0.0;
@@ -2836,17 +3484,22 @@ impl BuddyController {
             self.vz = 0.0;
             if self.toy_kick_active {
                 if let Some(nt) = self.nearby_toy {
-                    self.want = (nt.x - self.rx).atan2(nt.z - self.rz);
-                    let err = wrap(self.want - self.yaw);
-                    let a = TURN_WN * TURN_WN * err - 2.0 * TURN_WN * self.yaw_v;
-                    self.yaw_v = (self.yaw_v + a * dt).clamp(-TURN_MAX, TURN_MAX);
-                    self.yaw = wrap(self.yaw + self.yaw_v * dt);
+                    let dx = nt.x - self.rx;
+                    let dz = nt.z - self.rz;
+                    if dx.hypot(dz) > 4.0 {
+                        self.want = dx.atan2(dz);
+                    }
+                    self.step_yaw_spring(dt, TURN_WN * 0.75, TURN_MAX * 0.75);
                 } else {
                     self.yaw_v *= (-dt / 0.06).exp();
                 }
             } else if let Some(act) = self.active {
                 let u = (act.t / act.dur.max(0.1)).clamp(0.0, 1.0);
-                if matches!(act.clip, ClipId::BellyFlutter | ClipId::LieSide) && u < 0.17 {
+                if matches!(
+                    act.clip,
+                    ClipId::BellyFlutter | ClipId::LieSide | ClipId::SnowAngel
+                ) && u < 0.17
+                {
                     if let Some(ty) = act.turn_to {
                         let rem = (0.17 - u).max(0.015) * act.dur;
                         let step = wrap(ty - self.yaw) * (dt / rem).min(1.0);
@@ -2856,8 +3509,8 @@ impl BuddyController {
                 } else {
                     self.yaw_v *= (-dt / 0.05).exp();
                 }
-            } else if self.idle_mode == ClipId::LieSide {
-                // Smoothly turn slightly upward-oblique (`yaw -> -0.46 rad`) when entering `LieSide`
+            } else if matches!(self.idle_mode, ClipId::LieSide | ClipId::SnowAngel) {
+                // Smoothly turn slightly upward-oblique (`yaw -> -0.46 rad`) when entering `LieSide` / `SnowAngel`
                 // so the character lies diagonally above/away from the mouse cursor!
                 let err = wrap(-0.46 - self.yaw);
                 if err.abs() > 0.01 {
@@ -2907,8 +3560,13 @@ impl BuddyController {
             self.slow_t = 0.0;
             self.fast_t = 0.0;
         } else if let Some(iw) = self.idle_walk {
-            // During 방안 2 Walk-to-LieSpot: brisk `Gait::Walk` while walking, grounded `Gait::Idle` while standing/pivoting!
-            let walking_now = iw.stand_wait <= 0.0 && !iw.turning && self.speed > WALK_ON * 0.55;
+            // During 방안 2 Walk-to-LieSpot: brisk `Gait::Walk` with hysteresis (no Walk<->Idle flicker!)
+            let walk_thr = if prev_gait == Gait::Walk {
+                WALK_OFF
+            } else {
+                WALK_ON * 0.55
+            };
+            let walking_now = iw.stand_wait <= 0.0 && !iw.turning && self.speed > walk_thr;
             self.gait = if walking_now { Gait::Walk } else { Gait::Idle };
             self.slow_t = 0.0;
             self.fast_t = 0.0;
@@ -2926,7 +3584,10 @@ impl BuddyController {
             } else {
                 Gait::Run
             };
-            if self.grip.is_some() && matches!(self.gait, Gait::Run | Gait::Fly) {
+            let walk_only_form = self.formation_drive.map(|d| d.walk_only).unwrap_or(false);
+            if (self.grip.is_some() || walk_only_form || self.stroll.is_some())
+                && matches!(self.gait, Gait::Run | Gait::Fly)
+            {
                 self.gait = Gait::Walk;
             }
             self.slow_t = if pace < WALK_OFF { self.slow_t + dt } else { 0.0 };
@@ -2940,7 +3601,11 @@ impl BuddyController {
                 } else {
                     self.gait = fast_gait;
                 }
-            } else if pace > RUN_ON && self.grip.is_none() {
+            } else if pace > RUN_ON
+                && self.grip.is_none()
+                && !walk_only_form
+                && self.stroll.is_none()
+            {
                 self.fast_t += dt;
                 if self.fast_t > 0.07 * (1.0 - ss(190.0, 290.0, pace)) {
                     self.gait = fast_gait;
@@ -2982,16 +3647,13 @@ impl BuddyController {
             Gait::Idle => {}
         }
 
-        // 5. Seated Loading entry/exit (exact CatCursor!), Nearby Toy Kick, 4-Pose Idle Variety, Stretch/Scratch, Rest!
+        // 5. Seated Loading entry/exit (exact CatCursor!), Nearby Toy Kick, 6-Pose Idle Variety, Stretch/Scratch, Rest!
         if self.loading_pose_active {
             if !is_load {
-                let t0 = self.load_phase.rem_euclid(1.0);
                 self.loading_pose_active = false;
-                self.idle_mode = ClipId::IdleSitTilt;
-                self.idle_phase = t0;
                 self.still_time = self.still_time.max(self.rules.idle_sit_after);
-                self.idle_switch_timer = self.rules.idle_switch_min;
-                self.start_blend(0.24);
+                let next = self.pick_idle_variety_clip();
+                self.begin_idle_transition(next);
             } else {
                 let dur = self.clips.clip_duration(ClipId::Loading).max(0.4);
                 self.load_phase = (self.load_phase + dt / dur).rem_euclid(1.0);
@@ -3048,7 +3710,11 @@ impl BuddyController {
                     self.toy_kick_phase -= 1.0;
                     self.toy_kick_hit_done = false;
                 }
-            } else if self.nearby_toy.is_some() && self.still_time >= 0.45 && self.idle_walk.is_none() {
+            } else if self.nearby_toy.is_some()
+                && self.still_time >= 0.45
+                && self.idle_walk.is_none()
+                && !Self::is_lying_idle(self.idle_mode)
+            {
                 self.stroll = None;
                 self.idle_walk = None;
                 self.toy_kick_active = true;
@@ -3060,7 +3726,18 @@ impl BuddyController {
                 self.idle_since_move += dt;
                 self.idle_rest_timer += dt;
 
-                if self.still_time >= self.rules.idle_sit_after {
+                // Check post-5-minute Rest branch FIRST so simultaneous expiry with `idle_switch_timer`
+                // never lets Stretch/Scratch and Sleep clobber each other on the same tick!
+                if self.idle_rest_timer >= self.rules.rest_after {
+                    self.idle_rest_timer = 0.0;
+                    let rest_p = self.rules.current_rest_chance();
+                    if self.rand01() < rest_p {
+                        self.begin_idle_transition(ClipId::Sleep);
+                    } else {
+                        let next = self.pick_idle_variety_clip();
+                        self.begin_idle_transition(next);
+                    }
+                } else if self.still_time >= self.rules.idle_sit_after {
                     if self.idle_mode == ClipId::Idle {
                         let next = self.pick_idle_variety_clip();
                         self.begin_idle_transition(next);
@@ -3078,19 +3755,6 @@ impl BuddyController {
                                 self.begin_idle_transition(next);
                             }
                         }
-                    }
-                }
-
-                // Exact CatCursor post-5-minute Idle branch (`roll_post_idle_branch`):
-                // circadian 40~70% Rest (side-lying Sleep), else 5-minute Idle re-entry with fresh Idle pose!
-                if self.idle_walk.is_none() && self.idle_rest_timer >= self.rules.rest_after {
-                    self.idle_rest_timer = 0.0;
-                    let rest_p = self.rules.current_rest_chance();
-                    if self.rand01() < rest_p {
-                        self.begin_idle_transition(ClipId::Sleep);
-                    } else {
-                        let next = self.pick_idle_variety_clip();
-                        self.begin_idle_transition(next);
                     }
                 }
             }
@@ -3351,7 +4015,8 @@ impl BuddyController {
             }
         }
 
-        // 8. Apply vocal Meow/Woof overlay if triggered
+        // 8. Apply vocal Meow/Woof overlay honoring embedded/custom `ClipId::Meow` keyframes
+        // while keeping the happy smiling `:D` mouth synced to the authored lip-sync curve!
         if let Some((mut mt, loud)) = self.meow_t {
             let mdur = self.clips.clip_duration(ClipId::Meow).max(0.3);
             mt += dt;
@@ -3360,13 +4025,18 @@ impl BuddyController {
             } else {
                 self.meow_t = Some((mt, loud));
                 let u = mt / mdur;
-                let mp = meow_at(u, loud);
+                let mp = self.clips.pose(ClipId::Meow, u, 0.0);
                 let env = ss(0.0, MEOW_UP, u) * (1.0 - ss(MEOW_DOWN, 0.96, u));
-                pose.mouth.open = pose.mouth.open.max(mp.mouth.open);
-                pose.mouth.grin = pose.mouth.grin.max(mp.mouth.grin);
-                pose.fx.meow = pose.fx.meow.max(mp.fx.meow);
+                let grin_v = mp.mouth.grin.max(mp.mouth.open.clamp(0.0, 1.0));
+                pose.mouth.grin = pose.mouth.grin.max(grin_v);
+                pose.mouth.open = pose.mouth.open.max(mp.mouth.open * 0.25);
+                pose.fx.meow = pose.fx.meow.max(if mp.fx.meow > 0.01 { mp.fx.meow } else { env });
                 pose.fx.loud = loud;
-                pose.head.pitch -= env * 0.14;
+                pose.head.pitch += if mp.head.pitch.abs() > 1e-4 {
+                    mp.head.pitch * 0.45
+                } else {
+                    -env * 0.14
+                };
             }
         }
 
@@ -3452,6 +4122,14 @@ impl BuddyController {
         pose.spinner.alpha = (self.spin_a * 1.02).min(1.0);
         pose.spinner.phase = self.spin_t;
 
+        // Continuous hypnotic dizzy spiral eye spin (CatCursor-inspired, seamless through blend-in/out!)
+        if pose.eyes.dizzy > 0.01 {
+            self.eyes_phase = (self.eyes_phase + dt * 1.35 * TAU).rem_euclid(TAU);
+            pose.eyes.phase = self.eyes_phase;
+        } else {
+            self.eyes_phase = 0.0;
+        }
+
         // 9b. Exact CatCursor secondary head/ear/tail inertia (`LagState`) + cursor gaze (`LookState`)!
         self.secondary(&mut pose, dt, vp, t_pt_x, t_pt_z);
 
@@ -3461,6 +4139,8 @@ impl BuddyController {
             && !self.sleeping
             && !self.roll_active
             && !self.loading_pose_active
+            && !self.toy_kick_active
+            && self.idle_walk.is_none()
             && self.idle_mode == ClipId::Idle
         {
             4.5 * ss(9.0, 15.0, self.yaw_v.abs())

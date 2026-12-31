@@ -411,6 +411,48 @@ impl YarnBall {
         self.sticker_col = col;
     }
 
+    pub fn set_rot_y(&mut self, yaw: f64) {
+        let c = yaw.cos();
+        let s = yaw.sin();
+        self.m = [c, 0.0, s, 0.0, 1.0, 0.0, -s, 0.0, c];
+    }
+
+    /// Deterministic quantized hash of everything that affects this toy's rendered bitmap pixels
+    /// relative to surface origin `(x0, y0)`. When unchanged between frames, `draw()` can be skipped!
+    pub fn visual_hash(&self, x0: i32, y0: i32) -> u64 {
+        let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+        let mut mix = |v: u64| {
+            h ^= v;
+            h = h.wrapping_mul(0x0000_0100_0000_01b3);
+        };
+        let q = |v: f64, k: f64| -> u64 { (v * k).round() as i64 as u64 };
+        mix(self.kind as u64);
+        mix(q(self.r, 100.0));
+        mix(q(self.draw_scale, 500.0));
+        mix(q(self.x - x0 as f64, 16.0));
+        mix(q(self.z * se() - y0 as f64, 16.0));
+        mix(q(self.y, 16.0));
+        for &mv in &self.m {
+            mix(q(mv, 500.0));
+        }
+        match self.sticker_col {
+            Some(c) => {
+                mix(1);
+                mix(((c.r as u64) << 16) | ((c.g as u64) << 8) | (c.b as u64));
+            }
+            None => mix(0),
+        }
+        mix(self.fall_hole.is_some() as u64);
+        if self.kind == ToyKind::Yarn {
+            mix(self.tail.len() as u64);
+            for &(tx, tz) in &self.tail {
+                mix(q(tx - x0 as f64, 8.0));
+                mix(q(tz * se() - y0 as f64, 8.0));
+            }
+        }
+        h
+    }
+
     pub fn set_bounds(&mut self, left: f64, w: f64, top: f64, bottom: f64, scale: f64, reset: bool) {
         let se_v = se();
         self.r = 17.0 * scale;

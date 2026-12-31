@@ -4,6 +4,7 @@ pub mod character;
 pub mod clips;
 pub mod controller;
 pub mod json_lite;
+pub mod lzss;
 pub mod pose;
 pub mod rig;
 pub mod yarn;

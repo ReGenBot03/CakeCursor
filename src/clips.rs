@@ -47,9 +47,10 @@ pub enum ClipId {
     Meow = 24,
     RimKick = 25,
     IdleSitNod = 26,
+    SnowAngel = 27,
 }
 
-pub const ALL_CLIPS: [ClipId; 27] = [
+pub const ALL_CLIPS: [ClipId; 28] = [
     ClipId::Idle,
     ClipId::Walk,
     ClipId::Run,
@@ -77,6 +78,7 @@ pub const ALL_CLIPS: [ClipId; 27] = [
     ClipId::Meow,
     ClipId::RimKick,
     ClipId::IdleSitNod,
+    ClipId::SnowAngel,
 ];
 
 #[derive(Clone, Copy, Debug)]
@@ -117,6 +119,7 @@ impl ClipId {
             "meow" => Some(Self::Meow),
             "rimKick" => Some(Self::RimKick),
             "idleSitNod" => Some(Self::IdleSitNod),
+            "snowAngel" | "SnowAngel" => Some(Self::SnowAngel),
             _ => None,
         }
     }
@@ -150,6 +153,7 @@ impl ClipId {
             Self::Meow => "meow",
             Self::RimKick => "rimKick",
             Self::IdleSitNod => "idleSitNod",
+            Self::SnowAngel => "snowAngel",
         }
     }
 
@@ -182,6 +186,7 @@ impl ClipId {
             Self::Meow => "Speak Reaction",
             Self::RimKick => "Rim Kick (Fast)",
             Self::IdleSitNod => "Idle: Sit Nod",
+            Self::SnowAngel => "Idle: SnowAngel",
         }
     }
 
@@ -214,6 +219,7 @@ impl ClipId {
             Self::Meow => ClipMeta { id: self, duration: 1.1, looped: false, stride_length: None },
             Self::RimKick => ClipMeta { id: self, duration: 0.46, looped: false, stride_length: None },
             Self::IdleSitNod => ClipMeta { id: self, duration: 7.2, looped: true, stride_length: None },
+            Self::SnowAngel => ClipMeta { id: self, duration: 7.2, looped: true, stride_length: None },
         }
     }
 }
@@ -1743,6 +1749,116 @@ fn build_lie_side_seq() -> Seq {
     )
 }
 
+fn build_snow_angel_seq() -> Seq {
+    // 7.2s dreamy sky-facing `SnowAngel` loop starting from the exact `LieSide` ground/pivot setup,
+    // rolling face & belly skyward (`roll ~79°`, `pitch ~-65°`), and slowly sweeping/flapping arms
+    // and legs through wide snow-angel fan arcs with gentle skyward `+Z` lift so every sweep reads
+    // unmistakably at the 22° desktop camera angle!
+    let angel = |s: f64, open: f64, head_sway: f64, breath: f64| -> Pose {
+        let mut p = rest();
+        p.root.pivot_y = 22.65;
+        p.root.roll = (78.0 + s * 2.5) * DEG;
+        p.root.pitch = (-64.0 - s * 3.0) * DEG;
+        p.root.x = 0.0;
+        p.root.y = -11.3;
+        p.root.z = 0.0;
+
+        p.pelvis.y = 14.5 + breath * 0.35;
+        p.chest.y = 30.8 + breath * 0.65;
+        p.head.y = 50.0 + breath * 0.50;
+        p.head.z = 1.8;
+        p.head.yaw = (head_sway * 7.5) * DEG;
+        p.head.roll = (-4.0 + head_sway * 6.0) * DEG;
+        p.head.pitch = 6.0 * DEG;
+
+        // Wide circular snow-angel arm fan sweep around shoulders `(±10.5, 30.5)` at plush radius `15.2`
+        // + airy mid-stroke skyward `+Z` flutter so both near & far paws clearly flap on screen!
+        let a_ang = (-68.0 + s * 134.0) * DEG;
+        let ax = 10.5 + 15.2 * a_ang.cos();
+        let ay = 30.5 + 15.2 * a_ang.sin();
+        let az = 3.0 + (s * PI).sin() * 7.0 + s * 3.0;
+        p.arm_l.x = ax;
+        p.arm_l.y = ay;
+        p.arm_l.z = az;
+        p.arm_r.x = -ax;
+        p.arm_r.y = ay;
+        p.arm_r.z = az;
+
+        // Wide synchronized snow-angel V-sweep around hips `(±6.4, 12.3)` at natural radius `13.4`
+        // (`<= LEG_THIGH + LEG_SHIN = 15.6` -> zero leg overstretch!) + gentle skyward `+Z` lift!
+        let l_ang = (-2.0 + s * 62.0) * DEG;
+        let lx = 6.4 + 13.4 * l_ang.sin();
+        let ly = 12.3 - 13.4 * l_ang.cos();
+        let lz = 1.5 + (s * PI).sin() * 6.5 + s * 3.0;
+        p.leg_l.x = lx;
+        p.leg_l.y = ly;
+        p.leg_l.z = lz;
+        p.leg_r.x = -lx;
+        p.leg_r.y = ly;
+        p.leg_r.z = lz;
+
+        p.ear_l.splay = 0.06 + s * 0.16;
+        p.ear_r.splay = 0.06 + s * 0.16;
+        p.ear_l.pitch = -0.04 + s * 0.10;
+        p.ear_r.pitch = -0.04 + s * 0.10;
+        p.tail.lift = (16.0 + s * 12.0) * DEG;
+        p.tail.side = head_sway * 28.0 * DEG;
+        p.tail.wave = 0.26;
+        p.wings.spread = 0.56 + s * 0.36;
+        p.wings.flap = -0.28 + s * 0.48;
+        p.wings.pitch = 0.25;
+        p.eyes.open = open;
+        p.eyes.look_y = -0.15;
+        p.shadow.scale = 1.32 + s * 0.08;
+        p
+    };
+
+    const DUR: f64 = 7.2;
+    let p0 = angel(0.0, 1.0, 0.0, 0.0);
+    // Cycle 1 (0.0s -> 2.4s)
+    let c1_up = angel(0.5, 1.0, 0.45, 0.5);
+    let c1_hi = angel(1.0, 1.0, 0.85, 1.0);
+    let c1_dn = angel(0.5, 1.0, 0.25, 0.5);
+    let c1_lo = angel(0.0, 1.0, -0.35, 0.05);
+    // Cycle 2 (2.4s -> 4.8s) with relaxed blink near 2.9s
+    let c2_ba = angel(0.42, 1.0, -0.55, 0.42);
+    let c2_bb = angel(0.50, 0.04, -0.60, 0.50);
+    let c2_bc = angel(0.58, 1.0, -0.65, 0.58);
+    let c2_hi = angel(1.0, 1.0, -0.85, 1.0);
+    let c2_dn = angel(0.5, 1.0, -0.25, 0.5);
+    let c2_lo = angel(0.0, 1.0, 0.35, 0.05);
+    // Cycle 3 (4.8s -> 7.2s) with relaxed blink near 6.3s
+    let c3_up = angel(0.5, 1.0, 0.60, 0.5);
+    let c3_hi = angel(1.0, 1.0, 0.75, 1.0);
+    let c3_ba = angel(0.58, 1.0, 0.35, 0.58);
+    let c3_bb = angel(0.50, 0.04, 0.25, 0.50);
+    let c3_bc = angel(0.42, 1.0, 0.15, 0.42);
+
+    Seq::new(
+        &[
+            (0.00 / DUR, false, p0),
+            (0.60 / DUR, false, c1_up),
+            (1.20 / DUR, false, c1_hi),
+            (1.80 / DUR, false, c1_dn),
+            (2.40 / DUR, false, c1_lo),
+            (2.88 / DUR, false, c2_ba),
+            (2.98 / DUR, false, c2_bb),
+            (3.10 / DUR, false, c2_bc),
+            (3.60 / DUR, false, c2_hi),
+            (4.20 / DUR, false, c2_dn),
+            (4.80 / DUR, false, c2_lo),
+            (5.40 / DUR, false, c3_up),
+            (6.00 / DUR, false, c3_hi),
+            (6.48 / DUR, false, c3_ba),
+            (6.58 / DUR, false, c3_bb),
+            (6.70 / DUR, false, c3_bc),
+            (1.000, false, p0),
+        ],
+        true,
+        &[(ChannelGroup::Tail, 0.05)],
+    )
+}
+
 fn build_idle_prone_kick_seq() -> Seq {
     // 7.2s centered in-place playful prone leg-kick loop (controller walks on foot to the upper-right prone-spot
     // BEFORE gently lying flat in-place on the belly — zero sliding!):
@@ -1974,10 +2090,11 @@ pub struct BuddyClips {
     idle_sit_nod: Seq,
     idle_hug_knees: Seq,
     lie_side: Seq,
+    snow_angel: Seq,
     idle_prone_kick: Seq,
     idle_stretch: Seq,
     idle_scratch: Seq,
-    custom_seqs: [Option<(Seq, f64, bool)>; 27],
+    custom_seqs: [Option<(Seq, f64, bool)>; 28],
     pub idle0: Pose,
 }
 
@@ -2007,6 +2124,7 @@ impl BuddyClips {
             idle_sit_nod: build_idle_sit_nod_seq(),
             idle_hug_knees: build_idle_hug_knees_seq(),
             lie_side: build_lie_side_seq(),
+            snow_angel: build_snow_angel_seq(),
             idle_prone_kick: build_idle_prone_kick_seq(),
             idle_stretch: build_idle_stretch_seq(),
             idle_scratch: build_idle_scratch_seq(),
@@ -2052,7 +2170,11 @@ impl BuddyClips {
         let keys: Vec<(f64, bool, Pose)> =
             clip.keyframes.iter().map(|k| (k.t, k.hit, k.pose)).collect();
         let seq = Seq::new(&keys, clip.looped, &clip.lags);
-        seq.eval(t)
+        let mut p = seq.eval(t);
+        if p.eyes.dizzy > 0.01 && p.eyes.phase == 0.0 {
+            p.eyes.phase = t * 6.0 * TAU;
+        }
+        p
     }
 
     pub fn export_builtin_clip(&self, id: ClipId) -> CustomClip {
@@ -2071,6 +2193,7 @@ impl BuddyClips {
             ClipId::IdleSitNod => Some(&self.idle_sit_nod),
             ClipId::IdleHugKnees => Some(&self.idle_hug_knees),
             ClipId::LieSide => Some(&self.lie_side),
+            ClipId::SnowAngel => Some(&self.snow_angel),
             ClipId::IdleProneKick => Some(&self.idle_prone_kick),
             ClipId::IdleStretch => Some(&self.idle_stretch),
             ClipId::IdleScratch => Some(&self.idle_scratch),
@@ -2127,6 +2250,7 @@ impl BuddyClips {
             ClipId::IdleSitNod => self.idle_sit_nod.eval(t),
             ClipId::IdleHugKnees => self.idle_hug_knees.eval(t),
             ClipId::LieSide => self.lie_side.eval(t),
+            ClipId::SnowAngel => self.snow_angel.eval(t),
             ClipId::IdleProneKick => self.idle_prone_kick.eval(t),
             ClipId::IdleStretch => self.idle_stretch.eval(t),
             ClipId::IdleScratch => self.idle_scratch.eval(t),
@@ -2142,6 +2266,9 @@ impl BuddyClips {
         };
         p.root.yaw += yaw_base;
         p.fx.phase = t;
+        if p.eyes.dizzy > 0.01 && p.eyes.phase == 0.0 {
+            p.eyes.phase = t * 6.0 * TAU;
+        }
         p
     }
 }
