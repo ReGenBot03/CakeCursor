@@ -311,7 +311,7 @@ const DEG = Math.PI / 180;
 const RAD2DEG = 180 / Math.PI;
 
 const IDLE_LOOP_CLIPS = new Set([
-  'idle', 'idleSitTilt', 'idleSitNod', 'idleHugKnees', 'lieSide', 'idleProneKick'
+  'idle', 'idleSitTilt', 'idleSitNod', 'idleHugKnees', 'lieSide', 'snowAngel', 'idleProneKick'
 ]);
 
 const BONE_COLORS = {
@@ -453,6 +453,7 @@ async function saveLive(quiet = false) {
   const res = await apiPost('/api/save', state.pack);
   if (res.ok) {
     state.pack = res.pack;
+    renderRulesPanel();
     updateLiveBadge(res.cakecursor_running);
     drawBranchTree();
     if (!quiet) showToast('custom_anim.json 저장 및 CakeCursor 실시간 반영 완료');
@@ -488,11 +489,11 @@ function drawBranchTree() {
     { id: 'idleHugKnees', label: 'Idle: Hug Knees', x: 154, y: 108, w: 130, h: 26 },
     { id: 'lieSide', label: 'Idle: LieSide', x: 14, y: 140, w: 130, h: 26 },
     { id: 'idleProneKick', label: 'Idle: Prone Kick', x: 154, y: 140, w: 130, h: 26 },
-    { id: 'idleSitNod', label: 'Idle: Sit Nod (고개 끄덕 2회)', x: 14, y: 172, w: 270, h: 26 },
+    { id: 'idleSitNod', label: 'Idle: Sit Nod', x: 14, y: 172, w: 130, h: 26 },
+    { id: 'snowAngel', label: 'Idle: SnowAngel', x: 154, y: 172, w: 130, h: 26 },
     { id: 'idleStretch', label: `Stretch+Yawn (${stPct}%)`, x: 14, y: 204, w: 130, h: 26 },
     { id: 'idleScratch', label: `Scratch Head (${scPct}%)`, x: 154, y: 204, w: 130, h: 26 },
-    { id: 'toyKick', label: 'ToyKick (Idle 20px)', x: 14, y: 236, w: 130, h: 26 },
-    { id: 'rimKick', label: 'RimKick (Fast Click)', x: 154, y: 236, w: 130, h: 26 },
+    { id: 'toyKick', label: 'ToyKick (Idle 0.45s)', x: 14, y: 236, w: 270, h: 26 },
 
     { id: 'sleep', label: 'Rest: Sleep (LieSide)', x: 14, y: 310, w: 270, h: 26 },
 
@@ -505,17 +506,17 @@ function drawBranchTree() {
     { id: 'punchLeft', label: 'Punch Left', x: 14, y: 550, w: 130, h: 26 },
     { id: 'punchRight', label: 'Punch Right', x: 154, y: 550, w: 130, h: 26 },
     { id: 'punchBoth', label: 'Punch Both (Mid Click)', x: 14, y: 582, w: 130, h: 26 },
-    { id: 'dragPush', label: 'Drag Push', x: 154, y: 582, w: 130, h: 26 },
-    { id: 'toyPush', label: 'Toy Push (2H)', x: 14, y: 614, w: 130, h: 26 },
-    { id: 'roll', label: 'Roll (Wheel/MidDrag)', x: 154, y: 614, w: 130, h: 26 },
-    { id: 'loading', label: 'Loading', x: 14, y: 646, w: 130, h: 26 },
-    { id: 'meow', label: 'Speak Reaction', x: 154, y: 646, w: 130, h: 26 },
-    { id: 'sit', label: 'Sit', x: 14, y: 678, w: 130, h: 26 },
+    { id: 'rimKick', label: 'RimKick (Toy Rim Click)', x: 154, y: 582, w: 130, h: 26 },
+    { id: 'dragPush', label: 'Drag Push', x: 14, y: 614, w: 130, h: 26 },
+    { id: 'toyPush', label: 'Toy Push (2H)', x: 154, y: 614, w: 130, h: 26 },
+    { id: 'roll', label: 'Roll (Wheel/MidDrag)', x: 14, y: 646, w: 130, h: 26 },
+    { id: 'loading', label: 'Loading', x: 154, y: 646, w: 130, h: 26 },
+    { id: 'meow', label: 'Speak Reaction', x: 14, y: 678, w: 270, h: 26 },
   ];
 
   let html = `
     <rect x="6" y="84" width="286" height="186" rx="8" fill="#181c26" stroke="#2a3242" stroke-dasharray="3 3"/>
-    <text x="14" y="100" fill="#8b95aa" font-size="10.2" font-weight="600">정지 ${rules.idle_sit_after.toFixed(1)}s → Idle 5종 (${restMin}분 순환 · ${stPct}%/${scPct}% 1회)</text>
+    <text x="14" y="100" fill="#8b95aa" font-size="10.2" font-weight="600">정지 ${rules.idle_sit_after.toFixed(1)}s → Idle 6종 (${restMin}분 순환 · ${stPct}%/${scPct}% 1회)</text>
     <rect x="6" y="286" width="286" height="58" rx="8" fill="#171b24" stroke="#2a3242"/>
     <text x="14" y="302" fill="#79b8ff" font-size="10.2" font-weight="600">${restMin}분 → ${restMinPct}~${restMaxPct}% Rest (옆으로 누워 잠들기)</text>
     <rect x="6" y="360" width="286" height="90" rx="8" fill="#1a1a24" stroke="#36324a"/>
@@ -562,8 +563,8 @@ function renderRulesPanel() {
     const disp = item.pct ? `${Math.round(item.val * 100)}%` : Number(item.val).toFixed(item.step < 1 ? 1 : 0);
     html += `<div class="row"><label>${item.label}</label><input type="range" data-rule="${item.key}" min="${item.min}" max="${item.max}" step="${item.step}" value="${item.val}"/><span class="val" data-rule-val="${item.key}">${disp}</span></div>`;
   }
-  const idleNames = ['Sit Tilt', 'Hug Knees', 'LieSide', 'Prone Kick', 'Sit Nod'];
-  html += `<div class="group-title" style="margin-top:8px;">Idle 5종 랜덤 가중치</div>`;
+  const idleNames = ['Sit Tilt', 'Hug Knees', 'LieSide', 'Prone Kick', 'Sit Nod', 'SnowAngel'];
+  html += `<div class="group-title" style="margin-top:8px;">Idle 6종 랜덤 가중치</div>`;
   idleNames.forEach((nm, idx) => {
     const w = r.idle_weights[idx] ?? 1.0;
     html += `<div class="row"><label>${nm}</label><input type="range" data-iw="${idx}" min="0" max="5" step="0.5" value="${w}"/><span class="val" data-iw-val="${idx}">${w.toFixed(1)}</span></div>`;
