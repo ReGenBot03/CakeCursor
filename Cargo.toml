@@ -17,8 +17,12 @@ path = "src/main.rs"
 name = "CakeEditor"
 path = "src/bin/cake_editor.rs"
 
+[features]
+default = []
+dev-audit = ["tiny-skia/png-format"]
+
 [dependencies]
-tiny-skia = "0.11"
+tiny-skia = { version = "0.11", default-features = false, features = ["std", "simd"] }
 
 [dependencies.windows-sys]
 version = "0.59"
@@ -37,6 +41,7 @@ features = [
 
 [profile.release]
 opt-level = 3
-lto = "thin"
+lto = "fat"
 codegen-units = 1
 panic = "abort"
+strip = true
