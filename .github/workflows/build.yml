@@ -21,20 +21,22 @@ jobs:
         with:
           targets: x86_64-pc-windows-msvc
 
-      - name: Build CakeCursor & CakeEditor (x86_64-pc-windows-msvc)
+      - name: Run CakeCursor Smoke Test (dev-audit feature)
         shell: pwsh
         run: |
-          cargo build --release --locked --target x86_64-pc-windows-msvc --bins
+          cargo build --release --locked --features dev-audit --target x86_64-pc-windows-msvc --bin CakeCursor
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-
-      - name: Run Smoke Tests
-        shell: pwsh
-        run: |
           $binDir = "target/x86_64-pc-windows-msvc/release"
           $p1 = Start-Process -FilePath "$binDir/CakeCursor.exe" -ArgumentList "--smoke-test" -Wait -PassThru -RedirectStandardError "cake_smoke.err"
           Get-Content "cake_smoke.err" -Raw
           if ($p1.ExitCode -ne 0) { throw "CakeCursor smoke test failed ($($p1.ExitCode))" }
 
+      - name: Build Lean Release CakeCursor & CakeEditor (x86_64-pc-windows-msvc)
+        shell: pwsh
+        run: |
+          cargo build --release --locked --target x86_64-pc-windows-msvc --bins
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $binDir = "target/x86_64-pc-windows-msvc/release"
           $p2 = Start-Process -FilePath "$binDir/CakeEditor.exe" -ArgumentList "--smoke-test" -Wait -PassThru -RedirectStandardError "editor_smoke.err"
           Get-Content "editor_smoke.err" -Raw
           if ($p2.ExitCode -ne 0) { throw "CakeEditor smoke test failed ($($p2.ExitCode))" }
