@@ -213,10 +213,7 @@ impl EditorState {
                 ball.draw(&mut cv, 0.0, 0.0);
             }
         }
-        let png = cv
-            .pixmap
-            .encode_png()
-            .map_err(|e| format!("PNG encode failed: {e}"))?;
+        let png = encode_pixmap_png_stored(&cv.pixmap);
         let bones = project_bone_handles(&pose, ch, cx, cy, scale);
         let bones_json = bones
             .into_iter()
@@ -278,6 +275,7 @@ impl EditorState {
                     Accessory::None => "액세서리 없음",
                     Accessory::SantaHat => "산타 모자",
                     Accessory::LeafSprout => "머리 위 새싹",
+                    Accessory::Eyeball => "빨간 눈알",
                 };
                 JsonVal::obj(vec![
                     ("key", JsonVal::Str(a.as_key().to_string())),
@@ -595,6 +593,94 @@ fn run_editor_smoke_test() -> Result<(), String> {
         ));
     }
     Ok(())
+}
+
+fn crc32_ieee(a: &[u8], b: &[u8]) -> u32 {
+    let mut crc = 0xFFFF_FFFFu32;
+    for &byte in a.iter().chain(b.iter()) {
+        crc ^= byte as u32;
+        for _ in 0..8 {
+            crc = if (crc & 1) != 0 {
+                (crc >> 1) ^ 0xEDB8_8320
+            } else {
+                crc >> 1
+            };
+        }
+    }
+    !crc
+}
+
+fn adler32(data: &[u8]) -> u32 {
+    let mut s1 = 1u32;
+    let mut s2 = 0u32;
+    for &b in data {
+        s1 = (s1 + b as u32) % 65521;
+        s2 = (s2 + s1) % 65521;
+    }
+    (s2 << 16) | s1
+}
+
+/// Zero-dependency stored-DEFLATE RGBA PNG encoder for instant localhost `CakeEditor` previews.
+fn encode_pixmap_png_stored(pm: &tiny_skia::Pixmap) -> Vec<u8> {
+    let w = pm.width() as usize;
+    let h = pm.height() as usize;
+    let src = pm.data();
+    let row_bytes = 1 + w * 4;
+    let mut raw = Vec::with_capacity(h * row_bytes);
+    for y in 0..h {
+        raw.push(0u8); // PNG filter type 0 (None)
+        let row = &src[y * w * 4..(y + 1) * w * 4];
+        for px in row.chunks_exact(4) {
+            let a = px[3];
+            if a == 0 {
+                raw.extend_from_slice(&[0, 0, 0, 0]);
+            } else if a == 255 {
+                raw.extend_from_slice(px);
+            } else {
+                let a32 = a as u32;
+                let half = a32 / 2;
+                let r = ((px[0] as u32 * 255 + half) / a32).min(255) as u8;
+                let g = ((px[1] as u32 * 255 + half) / a32).min(255) as u8;
+                let b = ((px[2] as u32 * 255 + half) / a32).min(255) as u8;
+                raw.extend_from_slice(&[r, g, b, a]);
+            }
+        }
+    }
+
+    let mut zlib = Vec::with_capacity(raw.len() + 64);
+    zlib.push(0x78);
+    zlib.push(0x01);
+    let mut pos = 0usize;
+    while pos < raw.len() {
+        let chunk_len = (raw.len() - pos).min(65535);
+        let is_last = pos + chunk_len >= raw.len();
+        zlib.push(if is_last { 0x01 } else { 0x00 });
+        let len16 = chunk_len as u16;
+        zlib.extend_from_slice(&len16.to_le_bytes());
+        zlib.extend_from_slice(&(!len16).to_le_bytes());
+        zlib.extend_from_slice(&raw[pos..pos + chunk_len]);
+        pos += chunk_len;
+    }
+    zlib.extend_from_slice(&adler32(&raw).to_be_bytes());
+
+    let write_chunk = |out: &mut Vec<u8>, typ: &[u8; 4], data: &[u8]| {
+        out.extend_from_slice(&(data.len() as u32).to_be_bytes());
+        out.extend_from_slice(typ);
+        out.extend_from_slice(data);
+        out.extend_from_slice(&crc32_ieee(typ, data).to_be_bytes());
+    };
+
+    let mut out = Vec::with_capacity(zlib.len() + 64);
+    out.extend_from_slice(&[137, 80, 78, 71, 13, 10, 26, 10]);
+    let mut ihdr = [0u8; 13];
+    ihdr[0..4].copy_from_slice(&(w as u32).to_be_bytes());
+    ihdr[4..8].copy_from_slice(&(h as u32).to_be_bytes());
+    ihdr[8] = 8; // 8-bit depth
+    ihdr[9] = 6; // RGBA
+    write_chunk(&mut out, b"IHDR", &ihdr);
+    write_chunk(&mut out, b"IDAT", &zlib);
+    write_chunk(&mut out, b"IEND", &[]);
+    out
 }
 
 fn open_browser(url: &str) {
