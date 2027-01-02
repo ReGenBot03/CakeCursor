@@ -182,8 +182,54 @@ pub enum CharacterId {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum BellStyle {
     None,
-    Gold,
     Silver,
+    Gold,
+    Necktie,
+}
+
+impl BellStyle {
+    pub const ALL: [BellStyle; 4] = [
+        BellStyle::None,
+        BellStyle::Silver,
+        BellStyle::Gold,
+        BellStyle::Necktie,
+    ];
+
+    pub fn as_key(self) -> &'static str {
+        match self {
+            BellStyle::None => "none",
+            BellStyle::Silver => "silver",
+            BellStyle::Gold => "gold",
+            BellStyle::Necktie => "necktie",
+        }
+    }
+
+    pub fn from_key(s: &str) -> Option<Self> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "none" | "off" | "0" => Some(BellStyle::None),
+            "silver" | "1" => Some(BellStyle::Silver),
+            "gold" | "2" => Some(BellStyle::Gold),
+            "necktie" | "tie" | "3" => Some(BellStyle::Necktie),
+            _ => None,
+        }
+    }
+
+    pub const fn default_for(ch: CharacterId) -> Self {
+        match ch {
+            CharacterId::Gaetteok => BellStyle::None,
+            CharacterId::GaetteokBlueBell => BellStyle::Silver,
+            CharacterId::Doknyang => BellStyle::Gold,
+        }
+    }
+
+    /// `Necktie` is exclusive to `Doknyang`; any other character falls back cleanly to `None`.
+    pub const fn sanitize_for(self, ch: CharacterId) -> Self {
+        match (self, ch) {
+            (BellStyle::Necktie, CharacterId::Doknyang) => BellStyle::Necktie,
+            (BellStyle::Necktie, _) => BellStyle::None,
+            (other, _) => other,
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -405,19 +451,60 @@ impl CharacterId {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum WingStyle {
+    None,
+    White,
+    Black,
+}
+
+impl WingStyle {
+    pub const ALL: [WingStyle; 3] = [WingStyle::None, WingStyle::White, WingStyle::Black];
+
+    #[inline]
+    pub const fn is_enabled(self) -> bool {
+        !matches!(self, WingStyle::None)
+    }
+
+    pub fn as_key(self) -> &'static str {
+        match self {
+            WingStyle::None => "none",
+            WingStyle::White => "white",
+            WingStyle::Black => "black",
+        }
+    }
+
+    pub fn from_key(s: &str) -> Self {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "1" | "true" | "white" | "angel" => WingStyle::White,
+            "2" | "black" | "devil" | "bat" => WingStyle::Black,
+            _ => WingStyle::None,
+        }
+    }
+
+    pub const fn default_for(ch: CharacterId) -> Self {
+        match ch {
+            CharacterId::Doknyang => WingStyle::White,
+            CharacterId::Gaetteok | CharacterId::GaetteokBlueBell => WingStyle::None,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Accessory {
     None,
     SantaHat,
     LeafSprout,
     Eyeball,
+    Teeth,
 }
 
 impl Accessory {
-    pub const ALL: [Accessory; 4] = [
+    pub const ALL: [Accessory; 5] = [
         Accessory::None,
         Accessory::SantaHat,
         Accessory::LeafSprout,
         Accessory::Eyeball,
+        Accessory::Teeth,
     ];
 
     pub fn as_key(self) -> &'static str {
@@ -425,6 +512,7 @@ impl Accessory {
             Accessory::None => "none",
             Accessory::SantaHat => "santa_hat",
             Accessory::LeafSprout => "leaf_sprout",
+            Accessory::Teeth => "teeth",
             Accessory::Eyeball => "eyeball",
         }
     }
@@ -433,8 +521,19 @@ impl Accessory {
         match s.trim().to_ascii_lowercase().as_str() {
             "santa_hat" | "santa" | "1" | "true" => Accessory::SantaHat,
             "leaf_sprout" | "sprout" => Accessory::LeafSprout,
+            "teeth" | "tooth" => Accessory::Teeth,
             "eyeball" | "eye" | "red_eye" => Accessory::Eyeball,
             _ => Accessory::None,
+        }
+    }
+
+    /// Doknyang swaps `Sprout` out for `Teeth`; Gaetteok skins keep `Sprout` and disallow `Teeth`.
+    pub const fn sanitize_for(self, ch: CharacterId) -> Self {
+        match (self, ch) {
+            (Accessory::LeafSprout, CharacterId::Doknyang) => Accessory::None,
+            (Accessory::Teeth, CharacterId::Doknyang) => Accessory::Teeth,
+            (Accessory::Teeth, _) => Accessory::None,
+            (other, _) => other,
         }
     }
 
@@ -443,7 +542,7 @@ impl Accessory {
             Accessory::None => 0.0,
             Accessory::SantaHat => 40.0,
             Accessory::LeafSprout => 30.0,
-            Accessory::Eyeball => 34.0,
+            Accessory::Eyeball | Accessory::Teeth => 34.0,
         }
     }
 }
@@ -640,7 +739,8 @@ impl ToySet {
 pub struct CharacterSlotConfig {
     pub enabled: bool,
     pub accessory: Accessory,
-    pub wings: bool,
+    pub bell_style: BellStyle,
+    pub wings: WingStyle,
     pub outline_style: OutlineStyle,
     pub scale: f64,
 }
@@ -651,21 +751,24 @@ impl CharacterSlotConfig {
             CharacterId::Doknyang => Self {
                 enabled: true,
                 accessory: Accessory::Eyeball,
-                wings: true,
+                bell_style: BellStyle::default_for(ch),
+                wings: WingStyle::default_for(ch),
                 outline_style: OutlineStyle::White,
                 scale: 1.20,
             },
             CharacterId::GaetteokBlueBell => Self {
                 enabled: true,
                 accessory: Accessory::SantaHat,
-                wings: false,
+                bell_style: BellStyle::default_for(ch),
+                wings: WingStyle::default_for(ch),
                 outline_style: OutlineStyle::WindowTheme,
                 scale: 1.00,
             },
             CharacterId::Gaetteok => Self {
                 enabled: true,
                 accessory: Accessory::LeafSprout,
-                wings: false,
+                bell_style: BellStyle::default_for(ch),
+                wings: WingStyle::default_for(ch),
                 outline_style: OutlineStyle::WindowTheme,
                 scale: 0.80,
             },

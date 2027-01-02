@@ -104,7 +104,8 @@ use anim_store::{AnimStoreWatcher, CustomAnimPack};
 use audio::{SoundEngine, SystemVolumeWatcher};
 use canvas::{Canvas2d, Rgba};
 use character::{
-    Accessory, CharacterId, CharacterSlotConfig, OutlineStyle, PauseHotkey, ToyKind, ToySet,
+    Accessory, BellStyle, CharacterId, CharacterSlotConfig, OutlineStyle, PauseHotkey, ToyKind,
+    ToySet, WingStyle,
 };
 use clips::{ALL_CLIPS, ClipId};
 use controller::{
@@ -351,7 +352,7 @@ impl AppConfig {
 
         // Legacy v1 fields for smooth migration
         let mut v1_char = CharacterId::Gaetteok;
-        let mut v1_wings = false;
+        let mut v1_wings = WingStyle::None;
         let mut v1_acc = Accessory::None;
         let mut v1_out = OutlineStyle::White;
         let mut v1_scale = 1.00;
@@ -392,7 +393,7 @@ impl AppConfig {
                         v1_char = c;
                     }
                 }
-                "wings" => v1_wings = v == "1" || v == "true",
+                "wings" => v1_wings = WingStyle::from_key(v),
                 "accessory" => v1_acc = Accessory::from_key(v),
                 "outline_style" => v1_out = OutlineStyle::from_key(v),
                 "user_scale" => {
@@ -409,8 +410,17 @@ impl AppConfig {
                                 has_v2_slot_keys = true;
                                 match field {
                                     "enabled" => cfg.slots[idx].enabled = v == "1" || v == "true",
-                                    "accessory" => cfg.slots[idx].accessory = Accessory::from_key(v),
-                                    "wings" => cfg.slots[idx].wings = v == "1" || v == "true",
+                                    "accessory" => {
+                                        cfg.slots[idx].accessory = Accessory::from_key(v)
+                                            .sanitize_for(CharacterId::ALL[idx])
+                                    }
+                                    "bell" => {
+                                        if let Some(b) = BellStyle::from_key(v) {
+                                            cfg.slots[idx].bell_style =
+                                                b.sanitize_for(CharacterId::ALL[idx]);
+                                        }
+                                    }
+                                    "wings" => cfg.slots[idx].wings = WingStyle::from_key(v),
                                     "outline" => {
                                         cfg.slots[idx].outline_style = OutlineStyle::from_key(v)
                                     }
@@ -436,7 +446,8 @@ impl AppConfig {
             let si = v1_char.slot_index();
             cfg.slots[si] = CharacterSlotConfig {
                 enabled: true,
-                accessory: v1_acc,
+                accessory: v1_acc.sanitize_for(v1_char),
+                bell_style: BellStyle::default_for(v1_char),
                 wings: v1_wings,
                 outline_style: v1_out,
                 scale: v1_scale,
@@ -480,11 +491,13 @@ impl AppConfig {
             self.pause_hotkey.to_config_str(),
         );
         for (i, s) in self.slots.iter().enumerate() {
+            let ch = CharacterId::ALL[i];
             body.push_str(&format!(
-                "char{i}_enabled={}\nchar{i}_accessory={}\nchar{i}_wings={}\nchar{i}_outline={}\nchar{i}_scale={:.2}\n",
+                "char{i}_enabled={}\nchar{i}_accessory={}\nchar{i}_bell={}\nchar{i}_wings={}\nchar{i}_outline={}\nchar{i}_scale={:.2}\n",
                 if s.enabled { 1 } else { 0 },
-                s.accessory.as_key(),
-                if s.wings { 1 } else { 0 },
+                s.accessory.sanitize_for(ch).as_key(),
+                s.bell_style.sanitize_for(ch).as_key(),
+                s.wings.as_key(),
                 s.outline_style.as_key(),
                 s.scale,
             ));
@@ -1425,6 +1438,7 @@ fn compute_buddy_visual_hashes(
     mix_u(&mut h, ch as u64);
     mix_u(&mut h, scfg.wings as u64);
     mix_u(&mut h, scfg.accessory as u64);
+    mix_u(&mut h, scfg.bell_style.sanitize_for(ch) as u64);
     mix_u(&mut h, scfg.outline_style as u64);
     mix_u(&mut h, scfg.outline_style.resolve_hex().unwrap_or(0) as u64);
     mix_u(&mut h, q(frame.scale, 1000.0));
@@ -1994,7 +2008,7 @@ impl AppState {
         self.cfg.save();
 
         for i in 0..CHAR_SLOTS {
-            self.buddies[i].set_wings(self.cfg.slots[i].wings);
+            self.buddies[i].set_wings(self.cfg.slots[i].wings.is_enabled());
             self.buddies[i].set_scale(self.cfg.slots[i].scale);
             if !self.cfg.slots[i].enabled {
                 self.buddy_surfaces[i].hide();
@@ -2116,15 +2130,23 @@ impl AppState {
                 }
                 SettingsAction::SetCharacterAccessory(slot, acc) => {
                     if slot < CHAR_SLOTS {
-                        self.cfg.slots[slot].accessory = acc;
+                        let ch = CharacterId::ALL[slot];
+                        self.cfg.slots[slot].accessory = acc.sanitize_for(ch);
                         self.cfg.save();
                     }
                 }
-                SettingsAction::ToggleCharacterWings(slot) => {
+                SettingsAction::SetCharacterBell(slot, bell) => {
                     if slot < CHAR_SLOTS {
-                        self.cfg.slots[slot].wings = !self.cfg.slots[slot].wings;
+                        let ch = CharacterId::ALL[slot];
+                        self.cfg.slots[slot].bell_style = bell.sanitize_for(ch);
                         self.cfg.save();
-                        self.buddies[slot].set_wings(self.cfg.slots[slot].wings);
+                    }
+                }
+                SettingsAction::SetCharacterWings(slot, ws) => {
+                    if slot < CHAR_SLOTS {
+                        self.cfg.slots[slot].wings = ws;
+                        self.cfg.save();
+                        self.buddies[slot].set_wings(ws.is_enabled());
                     }
                 }
                 SettingsAction::SetCharacterOutline(slot, st) => {
@@ -2927,6 +2949,7 @@ impl AppState {
                     accessory: scfg.accessory,
                     hat_sway: frame.hat_sway,
                     outline_style: scfg.outline_style,
+                    bell_style: scfg.bell_style,
                 };
                 surf.canvas.clear();
                 let sk = self.rig.draw(&mut surf.canvas, &frame.pose, draw_opts);
@@ -3383,7 +3406,7 @@ fn run_doknyang_audit_sheet(out_path: &str) -> Result<(), String> {
                 y: cy,
                 scale,
                 character: CharacterId::Doknyang,
-                wings,
+                wings: if wings { WingStyle::White } else { WingStyle::None },
                 shadow: true,
                 outline: true,
                 rim: true,
@@ -3392,6 +3415,7 @@ fn run_doknyang_audit_sheet(out_path: &str) -> Result<(), String> {
                 accessory: acc,
                 hat_sway: [0.0; 3],
                 outline_style: OutlineStyle::White,
+                bell_style: CharacterId::Doknyang.profile().collar_bell,
             },
         );
     };
@@ -3495,7 +3519,7 @@ fn run_idle_audit_sheet(out_path: &str) -> Result<(), String> {
                 y: cy,
                 scale,
                 character: ch,
-                wings,
+                wings: if wings { WingStyle::White } else { WingStyle::None },
                 shadow: true,
                 outline: true,
                 rim: true,
@@ -3504,6 +3528,7 @@ fn run_idle_audit_sheet(out_path: &str) -> Result<(), String> {
                 accessory: Accessory::None,
                 hat_sway: [0.0; 3],
                 outline_style: OutlineStyle::White,
+                bell_style: ch.profile().collar_bell,
             },
         );
     };
@@ -3639,7 +3664,7 @@ fn run_toydrag_audit_sheet(out_path: &str) -> Result<(), String> {
                 y: frame.y - cell_orig_y,
                 scale: frame.scale,
                 character: ch,
-                wings,
+                wings: if wings { WingStyle::White } else { WingStyle::None },
                 shadow: true,
                 outline: true,
                 rim: true,
@@ -3648,6 +3673,7 @@ fn run_toydrag_audit_sheet(out_path: &str) -> Result<(), String> {
                 accessory: Accessory::None,
                 hat_sway: frame.hat_sway,
                 outline_style: OutlineStyle::White,
+                bell_style: ch.profile().collar_bell,
             };
             let sk = rig.draw(&mut buddy_cv, &frame.pose, d_opts);
             let occ = BallOccluder {
@@ -3736,7 +3762,7 @@ fn run_hat_audit_sheet(out_path: &str) -> Result<(), String> {
                 y: y0 + cell_h as f64 * cy_frac,
                 scale: scale_v,
                 character: ch,
-                wings,
+                wings: if wings { WingStyle::White } else { WingStyle::None },
                 shadow: false,
                 outline: true,
                 rim: true,
@@ -3745,6 +3771,7 @@ fn run_hat_audit_sheet(out_path: &str) -> Result<(), String> {
                 accessory: Accessory::SantaHat,
                 hat_sway: sway,
                 outline_style,
+                bell_style: ch.profile().collar_bell,
             },
         );
     };
@@ -3800,7 +3827,7 @@ fn run_hat_audit_sheet(out_path: &str) -> Result<(), String> {
                 y: y0 + cell_h as f64 * 0.64,
                 scale: 1.95,
                 character: ch,
-                wings: w,
+                wings: if w { WingStyle::White } else { WingStyle::None },
                 shadow: false,
                 outline: true,
                 rim: true,
@@ -3809,6 +3836,7 @@ fn run_hat_audit_sheet(out_path: &str) -> Result<(), String> {
                 accessory: Accessory::SantaHat,
                 hat_sway: [0.0; 3],
                 outline_style: ostyle,
+                bell_style: ch.profile().collar_bell,
             },
         );
     }
@@ -3867,7 +3895,7 @@ fn run_acc_audit_sheet(out_path: &str) -> Result<(), String> {
                 y: cy,
                 scale,
                 character: ch,
-                wings,
+                wings: if wings { WingStyle::White } else { WingStyle::None },
                 shadow: true,
                 outline: true,
                 rim: true,
@@ -3876,6 +3904,7 @@ fn run_acc_audit_sheet(out_path: &str) -> Result<(), String> {
                 accessory: acc,
                 hat_sway: [0.0; 3],
                 outline_style: OutlineStyle::White,
+                bell_style: ch.profile().collar_bell,
             },
         );
     };
@@ -3978,7 +4007,7 @@ fn run_wings_audit_sheet(out_path: &str) -> Result<(), String> {
                 y: y0 + cell_h as f64 * 0.78,
                 scale: 1.85,
                 character: ch,
-                wings: true,
+                wings: WingStyle::White,
                 shadow: true,
                 outline: true,
                 rim: true,
@@ -3987,6 +4016,7 @@ fn run_wings_audit_sheet(out_path: &str) -> Result<(), String> {
                 accessory: Accessory::SantaHat,
                 hat_sway: [0.0; 3],
                 outline_style: OutlineStyle::White,
+                bell_style: ch.profile().collar_bell,
             },
         );
     };
@@ -4048,7 +4078,7 @@ fn run_wings_audit_sheet(out_path: &str) -> Result<(), String> {
                 y: y0 + cell_h as f64 * (if is_bubble { 0.80 } else { 0.78 }),
                 scale: sc,
                 character: ch,
-                wings: w,
+                wings: if w { WingStyle::White } else { WingStyle::None },
                 shadow: true,
                 outline: true,
                 rim: true,
@@ -4057,6 +4087,7 @@ fn run_wings_audit_sheet(out_path: &str) -> Result<(), String> {
                 accessory: Accessory::None,
                 hat_sway: [0.0; 3],
                 outline_style: ostyle,
+                bell_style: ch.profile().collar_bell,
             },
         );
     }
@@ -4152,7 +4183,7 @@ fn run_cursor_audit_sheet(out_path: &str) -> Result<(), String> {
                     y: buddy_y,
                     scale,
                     character: ch,
-                    wings: false,
+                    wings: WingStyle::None,
                     shadow: true,
                     outline: true,
                     rim: true,
@@ -4161,6 +4192,7 @@ fn run_cursor_audit_sheet(out_path: &str) -> Result<(), String> {
                     accessory: acc,
                     hat_sway: [0.0; 3],
                     outline_style: OutlineStyle::White,
+                    bell_style: ch.profile().collar_bell,
                 },
             );
             draw_cursor_arrow(&mut sheet, ptr_x, ptr_y);
@@ -4207,7 +4239,7 @@ fn run_cursor_audit_sheet(out_path: &str) -> Result<(), String> {
                 y: y0 + cell_h as f64 * 0.68,
                 scale: 1.70,
                 character: ch,
-                wings: c_idx == 2 || c_idx == 3,
+                wings: if c_idx == 2 || c_idx == 3 { WingStyle::White } else { WingStyle::None },
                 shadow: true,
                 outline: true,
                 rim: true,
@@ -4216,6 +4248,7 @@ fn run_cursor_audit_sheet(out_path: &str) -> Result<(), String> {
                 accessory: Accessory::SantaHat,
                 hat_sway: [0.0; 3],
                 outline_style: ostyle,
+                bell_style: ch.profile().collar_bell,
             },
         );
     }
@@ -4319,7 +4352,7 @@ fn run_smoke_test(preview_out: Option<&str>, info_preview_out: Option<&str>) -> 
                     y: 110.0,
                     scale: 0.9,
                     character: ch,
-                    wings: clip == ClipId::Fly,
+                    wings: if clip == ClipId::Fly { WingStyle::White } else { WingStyle::None },
                     shadow: true,
                     outline: true,
                     rim: true,
@@ -4328,6 +4361,7 @@ fn run_smoke_test(preview_out: Option<&str>, info_preview_out: Option<&str>) -> 
                     accessory: Accessory::SantaHat,
                     hat_sway: [0.0; 3],
                     outline_style: OutlineStyle::White,
+                    bell_style: ch.profile().collar_bell,
                 },
             );
             let non_zero = cv.pixmap.data().chunks_exact(4).filter(|px| px[3] > 10).count();
@@ -4871,7 +4905,7 @@ fn run_smoke_test(preview_out: Option<&str>, info_preview_out: Option<&str>) -> 
         y: 150.0,
         scale: dn_frame.scale,
         character: CharacterId::Gaetteok,
-        wings: false,
+        wings: WingStyle::None,
         shadow: true,
         outline: true,
         rim: true,
@@ -4880,6 +4914,7 @@ fn run_smoke_test(preview_out: Option<&str>, info_preview_out: Option<&str>) -> 
         accessory: Accessory::None,
         hat_sway: [0.0; 3],
         outline_style: OutlineStyle::White,
+        bell_style: BellStyle::None,
     };
     let dn_sk = rig.draw(&mut dn_cv, &dn_frame.pose, dn_opts);
     let se_t = rig::se();
@@ -5550,15 +5585,15 @@ fn run_smoke_test(preview_out: Option<&str>, info_preview_out: Option<&str>) -> 
         let dcfg = AppConfig::default();
         if dcfg.active_slots() != vec![0, 1, 2]
             || dcfg.slots[0].accessory != Accessory::Eyeball
-            || !dcfg.slots[0].wings
+            || dcfg.slots[0].wings != WingStyle::White
             || dcfg.slots[0].outline_style != OutlineStyle::White
             || (dcfg.slots[0].scale - 1.20).abs() > 1e-6
             || dcfg.slots[1].accessory != Accessory::SantaHat
-            || dcfg.slots[1].wings
+            || dcfg.slots[1].wings != WingStyle::None
             || dcfg.slots[1].outline_style != OutlineStyle::WindowTheme
             || (dcfg.slots[1].scale - 1.00).abs() > 1e-6
             || dcfg.slots[2].accessory != Accessory::LeafSprout
-            || dcfg.slots[2].wings
+            || dcfg.slots[2].wings != WingStyle::None
             || dcfg.slots[2].outline_style != OutlineStyle::WindowTheme
             || (dcfg.slots[2].scale - 0.80).abs() > 1e-6
             || !dcfg.sound_enabled
@@ -5574,7 +5609,7 @@ fn run_smoke_test(preview_out: Option<&str>, info_preview_out: Option<&str>) -> 
             "config_version=1\ncharacter=doknyang\nwings=1\naccessory=eyeball\noutline_style=theme\nuser_scale=1.35\n",
         );
         if mig.active_slots() != vec![0]
-            || !mig.slots[0].wings
+            || mig.slots[0].wings != WingStyle::White
             || mig.slots[0].accessory != Accessory::Eyeball
             || mig.slots[0].outline_style != OutlineStyle::WindowTheme
             || (mig.slots[0].scale - 1.40).abs() > 1e-6
@@ -5597,9 +5632,9 @@ fn run_smoke_test(preview_out: Option<&str>, info_preview_out: Option<&str>) -> 
             mcfg.slots[i].enabled = true;
             mcfg.slots[i].scale = 1.00;
         }
-        mcfg.slots[0].wings = true; // ONLY Doknyang has wings -> ONLY Doknyang may Fly!
-        mcfg.slots[1].wings = false;
-        mcfg.slots[2].wings = false;
+        mcfg.slots[0].wings = WingStyle::Black; // ONLY Doknyang has wings -> ONLY Doknyang may Fly!
+        mcfg.slots[1].wings = WingStyle::None;
+        mcfg.slots[2].wings = WingStyle::None;
         let active_all = mcfg.active_slots();
         if active_all != vec![0, 1, 2] {
             return Err(format!("Canonical multi-char order mismatch: {:?}", active_all));
@@ -5670,7 +5705,7 @@ fn run_smoke_test(preview_out: Option<&str>, info_preview_out: Option<&str>) -> 
         let mut mbuddies: [BuddyController; CHAR_SLOTS] = std::array::from_fn(|i| {
             let mut b = BuddyController::new(1920.0, 1080.0, 1.0);
             b.seed_rng(0xCA0E_0001 + (i as u64) * 0x1047_2911);
-            b.set_wings(mcfg.slots[i].wings);
+            b.set_wings(mcfg.slots[i].wings.is_enabled());
             let mut p = CustomAnimPack::embedded_default();
             p.branch_rules.idle_sit_after = 1.2; // verify all 3 chars (incl. 3rd!) reliably enter Idle variety
             b.apply_custom_pack(&p);
@@ -5805,7 +5840,7 @@ fn run_smoke_test(preview_out: Option<&str>, info_preview_out: Option<&str>) -> 
         {
             let mut fbuddies: [BuddyController; CHAR_SLOTS] = std::array::from_fn(|i| {
                 let mut b = BuddyController::new(1920.0, 1080.0, 1.0);
-                b.set_wings(mcfg.slots[i].wings);
+                b.set_wings(mcfg.slots[i].wings.is_enabled());
                 b.snap_to_pos(360.0 - i as f64 * expected_s, 540.0, 400.0, 540.0);
                 b
             });
@@ -6243,6 +6278,37 @@ fn run_smoke_test(preview_out: Option<&str>, info_preview_out: Option<&str>) -> 
                 }
             }
         }
+        // Verify BellStyle, WingStyle, and Doknyang Teeth/Sprout sanitization persistence
+        {
+            let test_ini = "\
+config_version=2\n\
+char0_enabled=1\nchar0_accessory=teeth\nchar0_bell=necktie\nchar0_wings=black\n\
+char1_enabled=1\nchar1_accessory=teeth\nchar1_bell=necktie\nchar1_wings=white\n\
+char2_enabled=1\nchar2_accessory=sprout\nchar2_bell=gold\nchar2_wings=none\n";
+            let parsed = AppConfig::parse_from_str(test_ini);
+            if parsed.slots[0].accessory != Accessory::Teeth
+                || parsed.slots[0].bell_style != BellStyle::Necktie
+                || parsed.slots[0].wings != WingStyle::Black
+            {
+                return Err(format!("Expected Doknyang Teeth/Necktie/Black, got {:?}", parsed.slots[0]));
+            }
+            if parsed.slots[1].accessory != Accessory::None
+                || parsed.slots[1].bell_style != BellStyle::None
+                || parsed.slots[1].wings != WingStyle::White
+            {
+                return Err(format!("Expected GaetteokBlueBell Teeth/Necktie sanitized, got {:?}", parsed.slots[1]));
+            }
+            if parsed.slots[2].accessory != Accessory::LeafSprout
+                || parsed.slots[2].bell_style != BellStyle::Gold
+                || parsed.slots[2].wings != WingStyle::None
+            {
+                return Err(format!("Expected Gaetteok Sprout/Gold/None, got {:?}", parsed.slots[2]));
+            }
+            let sprouted_dok = AppConfig::parse_from_str("config_version=2\nchar0_enabled=1\nchar0_accessory=sprout\n");
+            if sprouted_dok.slots[0].accessory != Accessory::None {
+                return Err(format!("Expected Doknyang Sprout sanitized to None, got {:?}", sprouted_dok.slots[0].accessory));
+            }
+        }
     }
 
     // 5. Verify redesigned 4-tab Settings Popup & optional 2x2 visual audit PNG
@@ -6292,7 +6358,7 @@ fn run_smoke_test(preview_out: Option<&str>, info_preview_out: Option<&str>) -> 
                     y: cy,
                     scale,
                     character: ch,
-                    wings,
+                    wings: if wings { WingStyle::White } else { WingStyle::None },
                     shadow: true,
                     outline: true,
                     rim: true,
@@ -6301,6 +6367,7 @@ fn run_smoke_test(preview_out: Option<&str>, info_preview_out: Option<&str>) -> 
                     accessory: acc,
                     hat_sway: [0.0; 3],
                     outline_style: OutlineStyle::White,
+                    bell_style: ch.profile().collar_bell,
                 },
             );
         };
@@ -6432,21 +6499,24 @@ fn run_multi_audit_sheet(out_path: &str) -> Result<(), String> {
     mcfg.slots[0] = CharacterSlotConfig {
         enabled: true,
         accessory: Accessory::Eyeball,
-        wings: true,
+        bell_style: BellStyle::Gold,
+        wings: WingStyle::White,
         outline_style: OutlineStyle::White,
         scale: 1.00,
     };
     mcfg.slots[1] = CharacterSlotConfig {
         enabled: true,
         accessory: Accessory::SantaHat,
-        wings: false,
+        bell_style: BellStyle::Silver,
+        wings: WingStyle::None,
         outline_style: OutlineStyle::White,
         scale: 1.00,
     };
     mcfg.slots[2] = CharacterSlotConfig {
         enabled: true,
         accessory: Accessory::LeafSprout,
-        wings: false,
+        bell_style: BellStyle::None,
+        wings: WingStyle::None,
         outline_style: OutlineStyle::White,
         scale: 1.00,
     };
@@ -6487,7 +6557,7 @@ fn run_multi_audit_sheet(out_path: &str) -> Result<(), String> {
         let mut buddies: [BuddyController; CHAR_SLOTS] = std::array::from_fn(|i| {
             let mut b = BuddyController::new(480.0, 320.0, 1.0);
             b.seed_rng(0x5000 + i as u64 * 997);
-            b.set_wings(mcfg.slots[i].wings);
+            b.set_wings(mcfg.slots[i].wings.is_enabled());
             b.apply_custom_pack(&pack);
             b
         });
@@ -6577,6 +6647,7 @@ fn run_multi_audit_sheet(out_path: &str) -> Result<(), String> {
                     accessory: scfg.accessory,
                     hat_sway: fr.hat_sway,
                     outline_style: scfg.outline_style,
+                    bell_style: scfg.bell_style,
                 },
             );
         }
@@ -6623,9 +6694,9 @@ fn render_snow_angel_audit_sheet(out_path: &str) -> Result<(), String> {
         (ClipId::SnowAngel, 1.20 / 7.2),
         (ClipId::SnowAngel, 1.80 / 7.2),
     ];
-    let row_cfgs: [(CharacterId, bool, Accessory, OutlineStyle); 2] = [
-        (CharacterId::GaetteokBlueBell, false, Accessory::SantaHat, OutlineStyle::White),
-        (CharacterId::Doknyang, true, Accessory::Eyeball, OutlineStyle::White),
+    let row_cfgs: [(CharacterId, WingStyle, Accessory, OutlineStyle); 2] = [
+        (CharacterId::GaetteokBlueBell, WingStyle::None, Accessory::SantaHat, OutlineStyle::White),
+        (CharacterId::Doknyang, WingStyle::White, Accessory::Eyeball, OutlineStyle::White),
     ];
 
     for (r_idx, &(ch_id, wings, acc, ostyle)) in row_cfgs.iter().enumerate() {
@@ -6650,6 +6721,7 @@ fn render_snow_angel_audit_sheet(out_path: &str) -> Result<(), String> {
                     accessory: acc,
                     hat_sway: [0.0; 3],
                     outline_style: ostyle,
+                    bell_style: ch_id.profile().collar_bell,
                 },
             );
             sheet.begin_path();
@@ -6669,8 +6741,162 @@ fn render_snow_angel_audit_sheet(out_path: &str) -> Result<(), String> {
         .map_err(|e| format!("Failed to save SnowAngel audit PNG: {e}"))
 }
 
+#[cfg(feature = "dev-audit")]
+fn render_bell_necktie_audit_sheet(out_path: &str) -> Result<(), String> {
+    let mut rig = BipedRig::new();
+    let mut clips = clips::BuddyClips::new();
+    clips.apply_custom_pack(&CustomAnimPack::embedded_default());
+
+    let cols = 4u32;
+    let rows = 3u32;
+    let cw = 260u32;
+    let ch = 260u32;
+    let mut sheet = Canvas2d::new(cols * cw, rows * ch);
+    sheet.begin_path();
+    sheet.move_to(0.0, 0.0);
+    sheet.line_to((cols * cw) as f64, 0.0);
+    sheet.line_to((cols * cw) as f64, (rows * ch) as f64);
+    sheet.line_to(0.0, (rows * ch) as f64);
+    sheet.close_path();
+    sheet.set_fill_style(Rgba::from_hex(0x283040));
+    sheet.fill();
+
+    // Row 0: Doknyang wearing Teeth + Black Devil Wings + 10%-larger Gold Bell (Front, 3/4, Side, Back)
+    let r0_yaws = [0.0, -0.52, -1.55, std::f64::consts::PI];
+    for (c_idx, &yaw) in r0_yaws.iter().enumerate() {
+        let mut p = pose::rest();
+        p.root.yaw = yaw;
+        let ox = (c_idx as u32 * cw) as f64;
+        rig.draw(
+            &mut sheet,
+            &p,
+            DrawOpts {
+                x: ox + cw as f64 * 0.50,
+                y: ch as f64 * 0.78,
+                scale: 2.05,
+                character: CharacterId::Doknyang,
+                wings: WingStyle::Black,
+                shadow: true,
+                outline: true,
+                rim: true,
+                fx: false,
+                view: None,
+                accessory: Accessory::Teeth,
+                hat_sway: [0.0; 3],
+                outline_style: OutlineStyle::White,
+                bell_style: BellStyle::Gold,
+            },
+        );
+    }
+
+    // Row 1: Black Devil Wings in Fly & Gaetteok (Doknyang Fly 3/4 + Necktie, Doknyang Fly Back, GaetteokBlue Fly Black, GaetteokGray Rest Black)
+    let r1_specs: [(CharacterId, ClipId, f64, f64, Accessory, BellStyle); 4] = [
+        (CharacterId::Doknyang, ClipId::Fly, 0.25, -0.46, Accessory::Teeth, BellStyle::Necktie),
+        (CharacterId::Doknyang, ClipId::Fly, 0.25, 2.55, Accessory::Teeth, BellStyle::Gold),
+        (CharacterId::GaetteokBlueBell, ClipId::Fly, 0.25, -0.46, Accessory::None, BellStyle::Gold),
+        (CharacterId::Gaetteok, ClipId::Idle, 0.20, -0.35, Accessory::LeafSprout, BellStyle::Silver),
+    ];
+    for (c_idx, &(ch_id, cid, u, yaw, acc, bell)) in r1_specs.iter().enumerate() {
+        let p = clips.pose(cid, u, yaw);
+        let ox = (c_idx as u32 * cw) as f64;
+        let oy = ch as f64;
+        rig.draw(
+            &mut sheet,
+            &p,
+            DrawOpts {
+                x: ox + cw as f64 * 0.50,
+                y: oy + ch as f64 * 0.76,
+                scale: 1.85,
+                character: ch_id,
+                wings: WingStyle::Black,
+                shadow: true,
+                outline: true,
+                rim: true,
+                fx: false,
+                view: None,
+                accessory: acc,
+                hat_sway: [0.0; 3],
+                outline_style: OutlineStyle::White,
+                bell_style: bell,
+            },
+        );
+    }
+
+    // Row 2: Close-up Teeth & +10% Bell check (Front 2.45x, 3/4 2.45x, Eyeball+Bell Front 2.45x, Live 1.20x desktop scale)
+    let r2_specs: [(f64, Accessory, WingStyle, BellStyle, f64); 4] = [
+        (0.0, Accessory::Teeth, WingStyle::None, BellStyle::Gold, 2.45),
+        (-0.46, Accessory::Teeth, WingStyle::White, BellStyle::Gold, 2.25),
+        (0.0, Accessory::Eyeball, WingStyle::White, BellStyle::Gold, 2.15),
+        (-0.35, Accessory::Teeth, WingStyle::Black, BellStyle::Gold, 1.20),
+    ];
+    for (c_idx, &(yaw, acc, ws, bell, sc_v)) in r2_specs.iter().enumerate() {
+        let mut p = pose::rest();
+        p.root.yaw = yaw;
+        let ox = (c_idx as u32 * cw) as f64;
+        let oy = (2 * ch) as f64;
+        rig.draw(
+            &mut sheet,
+            &p,
+            DrawOpts {
+                x: ox + cw as f64 * 0.50,
+                y: oy + ch as f64 * 0.78,
+                scale: sc_v,
+                character: CharacterId::Doknyang,
+                wings: ws,
+                shadow: true,
+                outline: true,
+                rim: true,
+                fx: false,
+                view: None,
+                accessory: acc,
+                hat_sway: [0.0; 3],
+                outline_style: OutlineStyle::White,
+                bell_style: bell,
+            },
+        );
+    }
+
+    for r in 0..rows {
+        for c in 0..cols {
+            let ox = (c * cw) as f64;
+            let oy = (r * ch) as f64;
+            sheet.begin_path();
+            sheet.move_to(ox, oy);
+            sheet.line_to(ox + cw as f64, oy);
+            sheet.line_to(ox + cw as f64, oy + ch as f64);
+            sheet.line_to(ox, oy + ch as f64);
+            sheet.close_path();
+            sheet.set_stroke_style(Rgba::from_hex(0x455066));
+            sheet.set_line_width(1.2);
+            sheet.stroke();
+        }
+    }
+    sheet
+        .pixmap
+        .save_png(out_path)
+        .map_err(|e| format!("Failed to save Bell/Necktie audit PNG: {e}"))
+}
+
 fn main() {
     let args: Vec<String> = std::env::args().collect();
+
+    #[cfg(feature = "dev-audit")]
+    if let Some(idx) = args.iter().position(|a| a == "--bell-audit") {
+        let out_path = args
+            .get(idx + 1)
+            .map(|s| s.as_str())
+            .unwrap_or("bell_audit.png");
+        match render_bell_necktie_audit_sheet(out_path) {
+            Ok(()) => {
+                eprintln!("BELL_AUDIT_OK {out_path}");
+                return;
+            }
+            Err(e) => {
+                eprintln!("BELL_AUDIT_FAILED: {e}");
+                std::process::exit(1);
+            }
+        }
+    }
 
     #[cfg(feature = "dev-audit")]
     if let Some(idx) = args.iter().position(|a| a == "--snow-angel-audit") {
@@ -6966,7 +7192,7 @@ fn main() {
         let scfg = cfg.slots[i];
         let mut b = BuddyController::new(1920.0, 1080.0, scfg.scale);
         b.seed_rng(time_salt ^ (0xCA0E_1001_u64.wrapping_add((i as u64).wrapping_mul(0x517C_C1B7))));
-        b.set_wings(scfg.wings);
+        b.set_wings(scfg.wings.is_enabled());
         b.apply_custom_pack(&pack);
         b
     });

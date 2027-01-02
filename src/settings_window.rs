@@ -15,8 +15,8 @@ use std::time::Instant;
 use cake_cursor::anim_store::CustomAnimPack;
 use cake_cursor::canvas::{Canvas2d, Rgba};
 use cake_cursor::character::{
-    Accessory, CharacterId, CharacterSlotConfig, HK_MOD_ALT, HK_MOD_CONTROL, HK_MOD_SHIFT,
-    OutlineStyle, PauseHotkey, ToyKind, ToySet,
+    Accessory, BellStyle, CharacterId, CharacterSlotConfig, HK_MOD_ALT, HK_MOD_CONTROL,
+    HK_MOD_SHIFT, OutlineStyle, PauseHotkey, ToyKind, ToySet, WingStyle,
 };
 use cake_cursor::clips::{BuddyClips, ClipId};
 use cake_cursor::rig::{BipedRig, DrawOpts};
@@ -52,13 +52,13 @@ extern "system" {
 }
 
 const WIN_LOGICAL_W: f64 = 684.0;
-const WIN_LOGICAL_H: f64 = 496.0;
+const WIN_LOGICAL_H: f64 = 564.0;
 const PAD_L: f64 = 18.0;
 const PAD_R: f64 = 18.0;
 const PAD_T: f64 = 16.0;
 const PAD_B: f64 = 22.0;
 const CARD_W: f64 = WIN_LOGICAL_W - PAD_L - PAD_R; // 648.0
-const CARD_H: f64 = WIN_LOGICAL_H - PAD_T - PAD_B; // 458.0
+const CARD_H: f64 = WIN_LOGICAL_H - PAD_T - PAD_B; // 526.0
 
 const SETTINGS_TIMER_ID: usize = 92;
 const SETTINGS_TIMER_MS: u32 = 33; // ~30 FPS for silky live walking preview & Credit duo tilt
@@ -109,7 +109,8 @@ pub struct SettingsSnapshot {
 pub enum SettingsAction {
     ToggleCharacterEnabled(usize),
     SetCharacterAccessory(usize, Accessory),
-    ToggleCharacterWings(usize),
+    SetCharacterBell(usize, BellStyle),
+    SetCharacterWings(usize, WingStyle),
     SetCharacterOutline(usize, OutlineStyle),
     SetCharacterScale(usize, f64),
     ToggleToy(ToyKind),
@@ -904,8 +905,9 @@ enum HitId {
     Tab(usize),
     CharSelect(usize),
     CharEnable(usize),
-    CharAcc(usize, u8), // 0=None, 1=Santa, 2=Sprout, 3=Eyeball
-    CharWings(usize),
+    CharAcc(usize, u8),   // Doknyang: 0=None,1=Santa,2=Eyeball,3=Teeth; Gaetteok: 0=None,1=Santa,2=Sprout,3=Eyeball
+    CharWings(usize, u8), // 0=None, 1=White, 2=Black
+    CharBell(usize, u8),  // 0=None, 1=Silver, 2=Gold, 3=Necktie (Doknyang only)
     CharOutline(usize, u8), // 0=White, 1=Black, 2=Theme, 3=None
     CharSizeSlider(usize),
     ToyCard(usize),
@@ -1029,6 +1031,7 @@ fn compute_static_key(
     for sc in &snap.slots {
         mix(sc.enabled as u64);
         mix(sc.accessory as u64);
+        mix(sc.bell_style as u64);
         mix(sc.wings as u64);
         mix(sc.outline_style as u64);
         mix((sc.scale * 1000.0).round() as u64);
@@ -1051,7 +1054,8 @@ fn compute_static_key(
         HitId::CharSelect(i) => 20 + i as u64,
         HitId::CharEnable(i) => 30 + i as u64,
         HitId::CharAcc(r, a) => 40 + (r as u64) * 8 + a as u64,
-        HitId::CharWings(r) => 80 + r as u64,
+        HitId::CharBell(r, b) => 200 + (r as u64) * 8 + b as u64,
+        HitId::CharWings(r, w) => 230 + (r as u64) * 4 + w as u64,
         HitId::CharOutline(r, o) => 90 + (r as u64) * 8 + o as u64,
         HitId::CharSizeSlider(r) => 130 + r as u64,
         HitId::ToyCard(i) => 140 + i as u64,
@@ -1142,15 +1146,15 @@ const CONTENT_Y0: f64 = HEADER_DIV_Y + 16.0;
 const CHAR_LEFT_W: f64 = 216.0;
 const CHAR_COL_GAP: f64 = 14.0;
 const CHAR_STAGE_X: f64 = CONTENT_X0 + CHAR_LEFT_W + CHAR_COL_GAP + 16.0;
-const CHAR_STAGE_Y: f64 = CONTENT_Y0 + 16.0;
+const CHAR_STAGE_Y: f64 = CONTENT_Y0 + 14.0;
 const CHAR_STAGE_W: f64 = 128.0;
-const CHAR_STAGE_H: f64 = 124.0;
+const CHAR_STAGE_H: f64 = 120.0;
 const TOY_CARD_GAP: f64 = 12.0;
 const TOY_CARD_W: f64 = (CONTENT_W - TOY_CARD_GAP * 2.0) / 3.0;
-const TOY_CARD_H: f64 = 98.0;
-const TOY_GRID_Y0: f64 = CONTENT_Y0 + 14.0;
-const CREDIT_CARD_Y: f64 = CONTENT_Y0 + 4.0;
-const CREDIT_FACE_Y: f64 = CREDIT_CARD_Y + 62.0;
+const TOY_CARD_H: f64 = 112.0;
+const TOY_GRID_Y0: f64 = CONTENT_Y0 + 26.0;
+const CREDIT_CARD_Y: f64 = CONTENT_Y0 + 6.0;
+const CREDIT_FACE_Y: f64 = CREDIT_CARD_Y + 86.0;
 
 fn render_settings_static_into_dib(
     dib: &mut DibBuffer,
@@ -1316,7 +1320,7 @@ fn render_settings_static_into_dib(
     );
 
     let cy0 = div_y + 16.0;
-    let panel_h = 316.0;
+    let panel_h = 384.0;
 
     match tab {
         SettingsTab::Character => {
@@ -1332,13 +1336,13 @@ fn render_settings_static_into_dib(
             cv.set_fill_style(Rgba::from_hex(0xF5EDE0));
             cv.fill();
 
-            add_txt("Characters", cx0 + 16.0, cy0 + 15.0, 0x846E5A, 4, false);
+            add_txt("Characters", cx0 + 16.0, cy0 + 16.0, 0x846E5A, 4, false);
 
             let row_x = cx0 + 10.0;
             let row_w = left_w - 20.0; // 196.0
-            let row_h = 68.0;
-            let row_gap = 10.0;
-            let row_y0 = cy0 + 46.0;
+            let row_h = 82.0;
+            let row_gap = 14.0;
+            let row_y0 = cy0 + 54.0;
 
             for (row_idx, &ch) in CharacterId::ALL.iter().enumerate() {
                 let ry = row_y0 + row_idx as f64 * (row_h + row_gap);
@@ -1410,12 +1414,12 @@ fn render_settings_static_into_dib(
             cv.set_fill_style(Rgba::from_hex(0x2A3140));
             cv.fill();
 
-            // Right of preview stage: Character Name + Active/Hidden pill + clean `Wings` checkbox
+            // Right of preview stage: Character Name + Active/Hidden pill (centered vertically)
             let info_x = st_x + st_w + 18.0;
-            add_txt(p_ch.korean_name(), info_x, st_y + 18.0, 0x2E1F14, 11, false);
+            add_txt(p_ch.korean_name(), info_x, st_y + 32.0, 0x2E1F14, 11, false);
 
             let pill_x = info_x;
-            let pill_y = st_y + 49.0;
+            let pill_y = st_y + 66.0;
             let pill_w = 64.0;
             let pill_h = 22.0;
             rounded_rect_path(cv, pill_x, pill_y, pill_w, pill_h, 11.0);
@@ -1434,27 +1438,8 @@ fn render_settings_static_into_dib(
                 true,
             );
 
-            // Clean `Wings` toggle directly below (no "Live 3/4 walking preview" comment, no "(Fly gait)")
-            let wing_x = info_x;
-            let wing_y = st_y + 88.0;
-            let wing_cb = 16.0;
-            draw_crayon_checkbox(
-                cv,
-                wing_x,
-                wing_y,
-                wing_cb,
-                p_cfg.wings,
-                hover == HitId::CharWings(p_slot),
-                311 + p_slot as u32 * 41,
-            );
-            add_txt("Wings", wing_x + wing_cb + 9.0, wing_y + 0.5, 0x4E3B2B, 6, false);
-            layout.push(
-                to_px_rect(wing_x - 4.0, wing_y - 5.0, 100.0, wing_cb + 10.0, s),
-                HitId::CharWings(p_slot),
-            );
-
             // Subtle divider inside right editor card
-            let rdiv_y = cy0 + 154.0;
+            let rdiv_y = cy0 + 148.0;
             cv.begin_path();
             cv.move_to(rx0 + 16.0, rdiv_y);
             cv.line_to(rx0 + right_w - 16.0, rdiv_y);
@@ -1465,20 +1450,30 @@ fn render_settings_static_into_dib(
             let lbl_x = rx0 + 16.0;
             let ctrl_x = rx0 + 84.0;
 
-            // Row 1: Accessory chips (`None` / `Santa` / `Sprout` / `Eyeball`)
-            let acc_y = cy0 + 172.0;
+            // Row 1: Accessory chips (Doknyang: `None/Santa/Eyeball/Teeth`, Gaetteok: `None/Santa/Sprout/Eyeball`)
+            let acc_y = cy0 + 162.0;
             let chip_h = 28.0;
             add_txt("Accessory", lbl_x, acc_y + 6.5, 0x5C3B22, 4, false);
 
-            let acc_chips: [(u8, &str, Accessory, f64); 4] = [
-                (0, "None", Accessory::None, 54.0),
-                (1, "Santa", Accessory::SantaHat, 60.0),
-                (2, "Sprout", Accessory::LeafSprout, 66.0),
-                (3, "Eyeball", Accessory::Eyeball, 72.0),
-            ];
+            let acc_chips: [(u8, &str, Accessory, f64); 4] = if p_ch == CharacterId::Doknyang {
+                [
+                    (0, "None", Accessory::None, 54.0),
+                    (1, "Santa", Accessory::SantaHat, 60.0),
+                    (2, "Eyeball", Accessory::Eyeball, 72.0),
+                    (3, "Teeth", Accessory::Teeth, 62.0),
+                ]
+            } else {
+                [
+                    (0, "None", Accessory::None, 54.0),
+                    (1, "Santa", Accessory::SantaHat, 60.0),
+                    (2, "Sprout", Accessory::LeafSprout, 66.0),
+                    (3, "Eyeball", Accessory::Eyeball, 72.0),
+                ]
+            };
+            let cur_acc = p_cfg.accessory.sanitize_for(p_ch);
             let mut ax = ctrl_x;
             for (aid, lbl, acc_val, cw_chip) in acc_chips {
-                let on = p_cfg.accessory == acc_val;
+                let on = cur_acc == acc_val;
                 let is_hov = hover == HitId::CharAcc(p_slot, aid);
                 rounded_rect_path(cv, ax, acc_y, cw_chip, chip_h, 14.0);
                 cv.set_fill_style(Rgba::from_hex(if on {
@@ -1514,8 +1509,112 @@ fn render_settings_static_into_dib(
                 ax += cw_chip + 6.0;
             }
 
-            // Row 2: Outline swatch chips (`White` / `Black` / `Theme` / `None`)
-            let out_y = cy0 + 216.0;
+            // Row 2: Wings chips (`None` / `White` / `Black` — devil wings!)
+            let wing_y = cy0 + 200.0;
+            add_txt("Wings", lbl_x, wing_y + 6.5, 0x5C3B22, 4, false);
+
+            let wing_chips: [(u8, &str, WingStyle, f64); 3] = [
+                (0, "None", WingStyle::None, 54.0),
+                (1, "White", WingStyle::White, 62.0),
+                (2, "Black", WingStyle::Black, 62.0),
+            ];
+            let mut wx = ctrl_x;
+            for (wid, lbl, w_val, cw_chip) in wing_chips {
+                let on = p_cfg.wings == w_val;
+                let is_hov = hover == HitId::CharWings(p_slot, wid);
+                rounded_rect_path(cv, wx, wing_y, cw_chip, chip_h, 14.0);
+                cv.set_fill_style(Rgba::from_hex(if on {
+                    0x5C3B22
+                } else if is_hov {
+                    0xFAF2E6
+                } else {
+                    0xFFFBF2
+                }));
+                cv.fill();
+                cv.set_stroke_style(Rgba::from_hex(if on {
+                    0x5C3B22
+                } else if is_hov {
+                    0xBFA589
+                } else {
+                    0xE2D4C0
+                }));
+                cv.set_line_width(1.0);
+                cv.stroke();
+
+                add_txt(
+                    lbl,
+                    wx + cw_chip * 0.5,
+                    wing_y + 6.5,
+                    if on { 0xFFFBF2 } else { 0x4E3B2B },
+                    8,
+                    true,
+                );
+                layout.push(
+                    to_px_rect(wx, wing_y, cw_chip, chip_h, s),
+                    HitId::CharWings(p_slot, wid),
+                );
+                wx += cw_chip + 6.0;
+            }
+
+            // Row 3: Collar Bell chips (`None` / `Silver` / `Gold` + `Necktie` for Doknyang only!)
+            let bell_y = cy0 + 238.0;
+            add_txt("Bell", lbl_x, bell_y + 6.5, 0x5C3B22, 4, false);
+
+            let bell_chips: &[(u8, &str, BellStyle, f64)] = if p_ch == CharacterId::Doknyang {
+                &[
+                    (0, "None", BellStyle::None, 54.0),
+                    (1, "Silver", BellStyle::Silver, 62.0),
+                    (2, "Gold", BellStyle::Gold, 56.0),
+                    (3, "Necktie", BellStyle::Necktie, 74.0),
+                ]
+            } else {
+                &[
+                    (0, "None", BellStyle::None, 54.0),
+                    (1, "Silver", BellStyle::Silver, 62.0),
+                    (2, "Gold", BellStyle::Gold, 56.0),
+                ]
+            };
+            let cur_bell = p_cfg.bell_style.sanitize_for(p_ch);
+            let mut bx = ctrl_x;
+            for &(bid, lbl, b_val, cw_chip) in bell_chips {
+                let on = cur_bell == b_val;
+                let is_hov = hover == HitId::CharBell(p_slot, bid);
+                rounded_rect_path(cv, bx, bell_y, cw_chip, chip_h, 14.0);
+                cv.set_fill_style(Rgba::from_hex(if on {
+                    0x5C3B22
+                } else if is_hov {
+                    0xFAF2E6
+                } else {
+                    0xFFFBF2
+                }));
+                cv.fill();
+                cv.set_stroke_style(Rgba::from_hex(if on {
+                    0x5C3B22
+                } else if is_hov {
+                    0xBFA589
+                } else {
+                    0xE2D4C0
+                }));
+                cv.set_line_width(1.0);
+                cv.stroke();
+
+                add_txt(
+                    lbl,
+                    bx + cw_chip * 0.5,
+                    bell_y + 6.5,
+                    if on { 0xFFFBF2 } else { 0x4E3B2B },
+                    8,
+                    true,
+                );
+                layout.push(
+                    to_px_rect(bx, bell_y, cw_chip, chip_h, s),
+                    HitId::CharBell(p_slot, bid),
+                );
+                bx += cw_chip + 6.0;
+            }
+
+            // Row 4: Outline swatch chips (`White` / `Black` / `Theme` / `None`)
+            let out_y = cy0 + 276.0;
             add_txt("Outline", lbl_x, out_y + 6.5, 0x5C3B22, 4, false);
 
             let theme_hex = OutlineStyle::WindowTheme.resolve_hex().unwrap_or(0x8FA7C7);
@@ -1619,8 +1718,8 @@ fn render_settings_static_into_dib(
                 ox += cw_chip + 5.0;
             }
 
-            // Row 3: Size colored-pencil slider (`60%..160%`, 20% steps = 6 positions) + `%` readout
-            let sl_cy = cy0 + 274.0;
+            // Row 5: Size colored-pencil slider (`60%..160%`, 20% steps = 6 positions) + `%` readout
+            let sl_cy = cy0 + 340.0;
             add_txt("Size", lbl_x, sl_cy - 7.5, 0x5C3B22, 4, false);
 
             let sl_x0 = ctrl_x + 4.0;
@@ -1770,8 +1869,8 @@ fn render_settings_static_into_dib(
 
         SettingsTab::Settings => {
             // Card 1: General Settings (`#F5EDE0`, clean Proposal A layout)
-            let sec1_y = cy0 + 4.0;
-            let sec1_h = 228.0;
+            let sec1_y = cy0 + 16.0;
+            let sec1_h = 246.0;
             rounded_rect_path(cv, cx0, sec1_y, cw, sec1_h, 14.0);
             cv.set_fill_style(Rgba::from_hex(0xF5EDE0));
             cv.fill();
@@ -1952,13 +2051,13 @@ fn render_settings_static_into_dib(
             layout.push(to_px_rect(pb_x, hk_y, pb_w, hk_h, s), HitId::PauseBadgeBtn);
 
             // Card 2: Customization single horizontal bar (`#F5EDE0`)
-            let sec2_y = sec1_y + sec1_h + 14.0;
-            let sec2_h = 66.0;
+            let sec2_y = sec1_y + sec1_h + 18.0;
+            let sec2_h = 82.0;
             rounded_rect_path(cv, cx0, sec2_y, cw, sec2_h, 14.0);
             cv.set_fill_style(Rgba::from_hex(0xF5EDE0));
             cv.fill();
 
-            add_txt("Customization", pad_x, sec2_y + 25.0, 0x3E2B1C, 6, false);
+            add_txt("Customization", pad_x, sec2_y + 33.0, 0x3E2B1C, 6, false);
 
             let cbtn_h = 34.0;
             let cbtn_y = sec2_y + (sec2_h - cbtn_h) * 0.5;
@@ -2006,13 +2105,13 @@ fn render_settings_static_into_dib(
         SettingsTab::Info => {
             // Credit tab: warm `#F5EDE0` card (animated duo character faces composited in fast sub-rect overlay)
             let card_y = CREDIT_CARD_Y;
-            let card_h = 308.0;
+            let card_h = 372.0;
             rounded_rect_path(cv, cx0, card_y, cw, card_h, 14.0);
             cv.set_fill_style(Rgba::from_hex(0xF5EDE0));
             cv.fill();
 
             let mid_x = cx0 + cw * 0.5;
-            add_txt("CakeCursor", mid_x, card_y + 100.0, 0x2B241E, 0, true);
+            add_txt("CakeCursor", mid_x, card_y + 126.0, 0x2B241E, 0, true);
         }
     }
 
@@ -2116,7 +2215,7 @@ fn render_settings_static_into_dib(
         // Credit tab multi-segment clickable hyperlinks
         if tab == SettingsTab::Info {
             let center_x = (cx0 + cw * 0.5) * s;
-            let base_y = (cy0 + 148.0) * s;
+            let base_y = (cy0 + 176.0) * s;
             let line_step = 26.0 * s;
             for (line_idx, segs) in CREDIT_LINES.iter().enumerate() {
                 let mut seg_wides: Vec<Vec<u16>> = Vec::with_capacity(segs.len());
@@ -2285,6 +2384,7 @@ fn render_settings_anim_overlay(
                     accessory: p_cfg.accessory,
                     hat_sway: sway,
                     outline_style: p_cfg.outline_style,
+                    bell_style: p_cfg.bell_style.sanitize_for(p_ch),
                 },
             );
             anim_canvas.restore();
@@ -2858,23 +2958,57 @@ unsafe extern "system" fn settings_wnd_proc(
                                     st.present();
                                 }
                             }
-                            HitId::CharWings(row) => {
+                            HitId::CharWings(row, wid) => {
                                 st.preview_slot = row;
-                                st.snap.slots[row].wings = !st.snap.slots[row].wings;
-                                st.emit(SettingsAction::ToggleCharacterWings(row));
+                                let next = match wid {
+                                    0 => WingStyle::None,
+                                    1 => WingStyle::White,
+                                    _ => WingStyle::Black,
+                                };
+                                if st.snap.slots[row].wings != next {
+                                    st.snap.slots[row].wings = next;
+                                    st.emit(SettingsAction::SetCharacterWings(row, next));
+                                }
                                 st.present();
                             }
                             HitId::CharAcc(row, aid) => {
                                 st.preview_slot = row;
-                                let next = match aid {
-                                    0 => Accessory::None,
-                                    1 => Accessory::SantaHat,
-                                    2 => Accessory::LeafSprout,
-                                    _ => Accessory::Eyeball,
-                                };
+                                let ch = CharacterId::ALL[row];
+                                let next = if ch == CharacterId::Doknyang {
+                                    match aid {
+                                        0 => Accessory::None,
+                                        1 => Accessory::SantaHat,
+                                        2 => Accessory::Eyeball,
+                                        _ => Accessory::Teeth,
+                                    }
+                                } else {
+                                    match aid {
+                                        0 => Accessory::None,
+                                        1 => Accessory::SantaHat,
+                                        2 => Accessory::LeafSprout,
+                                        _ => Accessory::Eyeball,
+                                    }
+                                }
+                                .sanitize_for(ch);
                                 if st.snap.slots[row].accessory != next {
                                     st.snap.slots[row].accessory = next;
                                     st.emit(SettingsAction::SetCharacterAccessory(row, next));
+                                }
+                                st.present();
+                            }
+                            HitId::CharBell(row, bid) => {
+                                st.preview_slot = row;
+                                let ch = CharacterId::ALL[row];
+                                let next = match bid {
+                                    0 => BellStyle::None,
+                                    1 => BellStyle::Silver,
+                                    2 => BellStyle::Gold,
+                                    _ => BellStyle::Necktie,
+                                }
+                                .sanitize_for(ch);
+                                if st.snap.slots[row].bell_style != next {
+                                    st.snap.slots[row].bell_style = next;
+                                    st.emit(SettingsAction::SetCharacterBell(row, next));
                                 }
                                 st.present();
                             }
@@ -3220,22 +3354,25 @@ pub fn verify_and_render_all_tabs(preview_out: Option<&str>) -> Result<(), Strin
         slots: [
             CharacterSlotConfig {
                 enabled: true,
-                accessory: Accessory::Eyeball,
-                wings: true,
+                accessory: Accessory::Teeth,
+                bell_style: BellStyle::Gold,
+                wings: WingStyle::Black,
                 outline_style: OutlineStyle::White,
-                scale: 1.00,
+                scale: 1.20,
             },
             CharacterSlotConfig {
                 enabled: true,
                 accessory: Accessory::SantaHat,
-                wings: false,
+                bell_style: BellStyle::Silver,
+                wings: WingStyle::None,
                 outline_style: OutlineStyle::Black,
                 scale: 1.00,
             },
             CharacterSlotConfig {
                 enabled: true,
                 accessory: Accessory::LeafSprout,
-                wings: false,
+                bell_style: BellStyle::Gold,
+                wings: WingStyle::None,
                 outline_style: OutlineStyle::WindowTheme,
                 scale: 0.80,
             },
