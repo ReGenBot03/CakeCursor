@@ -455,6 +455,13 @@ pub struct FormationDrive {
     pub y_px: f64,
     pub max_speed: f64,
     pub accel: f64,
+    /// Optional acceleration inertia time constant (seconds) used when `!walk_only` and
+    /// accelerating (`des_spd > cur_spd`) so rear followers naturally stretch on mouse acceleration.
+    pub accel_tau: f64,
+    /// Optional Hooke's-law elastic follow time constant (seconds) for `!walk_only` chasing:
+    /// produces a natural velocity-proportional stretch (`stretch_px ≈ speed * follow_tau`) while
+    /// moving, and springs smoothly back to zero as the ahead character slows down!
+    pub follow_tau: f64,
     pub slow_radius: f64,
     pub walk_only: bool,
 }
@@ -2342,6 +2349,12 @@ impl BuddyController {
                 //   reversing 180° in a single frame.
                 let (des_vx, des_vz) = if gd <= 0.6 {
                     (0.0, 0.0)
+                } else if fd.follow_tau > 0.02 {
+                    // Scale-invariant Hooke's-law elastic follow: `v_px = gd_px / follow_tau`,
+                    // so moving fast stretches rear followers proportionally (`stretch ≈ V * follow_tau`)!
+                    let spring_spd = gd * (1.0 - (-h / fd.follow_tau).exp()) / h;
+                    let des_spd = spring_spd.min(max_spd);
+                    (gx / gd * des_spd, gz / gd * des_spd)
                 } else {
                     let nx = (gd * (-h / 0.014).exp()).min(10.0);
                     let step_d = (gd - nx).min(max_spd * h);
@@ -2358,16 +2371,28 @@ impl BuddyController {
                 } else {
                     0.0
                 };
-                // Zero damping lag on straight lines (`turn_amt <= 0.08`), silky plush velocity
-                // damping on 45°..180° sharp U-turns (`tau_v` smoothly up to `0.185s`), tightened
-                // gently right at arrival (`gd < 20`) so settling never orbits or overshoots.
+                // Combine two smooth, orthogonal velocity-damping regimes:
+                // 1) Turn damping (`tau_turn` up to `0.185s` on 45°..180° sharp U-turns)
+                // 2) Acceleration inertia (`fd.accel_tau` ONLY while accelerating `des_spd > cur_spd`)
+                //    so rear followers naturally & progressively stretch when the mouse accelerates,
+                //    while braking/decelerating remains crisp with zero overshoot!
                 let near_k = ss(4.0, 22.0, gd);
                 let turn_k = ss(0.08, 1.0, turn_amt).powf(1.2) * near_k;
-                let alpha = if turn_k <= 1e-4 {
+                let tau_turn = if turn_k <= 1e-4 {
+                    0.0
+                } else {
+                    mix(0.012, 0.185, turn_k)
+                };
+                let tau_acc = if fd.accel_tau > 1e-4 && des_spd > cur_spd + 1.0 {
+                    fd.accel_tau * near_k
+                } else {
+                    0.0
+                };
+                let tau_eff = tau_turn.max(tau_acc);
+                let alpha = if tau_eff <= 1e-4 {
                     1.0
                 } else {
-                    let tau_v = mix(0.012, 0.185, turn_k);
-                    1.0 - (-h / tau_v).exp()
+                    1.0 - (-h / tau_eff).exp()
                 };
 
                 let mut nvx = self.vx + (des_vx - self.vx) * alpha;

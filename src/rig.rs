@@ -474,12 +474,22 @@ pub fn solve(pose: &Pose, ch: CharacterId, _hat_sway: [f64; 3]) -> Skeleton {
 
     // Arms (elastic stretch enabled for cartoon stretch-arm punch!)
     let solve_arm = |side: f64, ap: LimbPose| -> ArmJoint {
+        let (sh_x, sh_y, sh_z) = if prof.is_chubby {
+            (15.2, -4.4, 1.4)
+        } else {
+            (9.5, -4.4, 0.5)
+        };
         let sh_l = add(
-            add(add(che_l, right_l, side * 9.5), up_l, -4.4),
+            add(add(che_l, right_l, side * sh_x), up_l, sh_y),
             fwd_l,
-            0.5,
+            sh_z,
         );
-        let tgt_l = v3(ap.x, ap.y, ap.z);
+        let chubby_out = if prof.is_chubby {
+            side * 5.6 * (1.0 - smooth(ap.z, 18.0, 34.0))
+        } else {
+            0.0
+        };
+        let tgt_l = v3(ap.x + chubby_out, ap.y, ap.z);
         let pole_l = add(
             v3(
                 right_l.x * side * 0.7,
@@ -504,9 +514,11 @@ pub fn solve(pose: &Pose, ch: CharacterId, _hat_sway: [f64; 3]) -> Skeleton {
     // Legs (bipedal 2-bone IK; allows trailing leg extension up to 1.90x during crouched DragPush)
     let knee_fwd = nrm(lerp_v(fwd_l, v3(0.0, 0.0, 1.0), bent_fwd), v3(0.0, 0.0, 1.0));
     let solve_leg = |side: f64, lp: LimbPose| -> LegJoint {
-        let hip_l = add(add(pel_l, right_l, side * 6.4), up_l, -2.2);
+        let hip_x = if prof.is_chubby { 7.6 } else { 6.4 };
+        let hip_l = add(add(pel_l, right_l, side * hip_x), up_l, -2.2);
         let foot_y = lp.y.max(0.0);
-        let ankle_l = v3(lp.x, foot_y + 3.2, lp.z);
+        let foot_x = lp.x + if prof.is_chubby { side * 1.2 } else { 0.0 };
+        let ankle_l = v3(foot_x, foot_y + 3.2, lp.z);
         let pole_l = add(knee_fwd, right_l, side * 0.12);
         let (knee_l, end_l, _) = ik2(hip_l, ankle_l, LEG_THIGH, LEG_SHIN, pole_l, 1.90);
         LegJoint {
@@ -567,6 +579,9 @@ pub fn solve(pose: &Pose, ch: CharacterId, _hat_sway: [f64; 3]) -> Skeleton {
     let t_up_l = nrm(cross(right_l, t_back_l), v3(0.0, 1.0, 0.0));
     let tail_base_l = if prof.tail.s_curve {
         add(add(pel_l, t_back_l, 9.8), t_up_l, -1.0)
+    } else if prof.is_chubby {
+        // Place Chubby Gaetteok's tail cleanly behind the wide round pelvis!
+        add(add(pel_l, t_back_l, 17.4), t_up_l, -1.8)
     } else {
         // Place Gaetteok's tail root cleanly on the outer back surface of the pelvis with generous body clearance
         add(add(pel_l, t_back_l, 11.4), t_up_l, -1.8)
@@ -613,10 +628,15 @@ pub fn solve(pose: &Pose, ch: CharacterId, _hat_sway: [f64; 3]) -> Skeleton {
     let flap_a = pose.wings.flap;
     let spread = pose.wings.spread.clamp(0.3, 1.5);
     let wing_pt = |side: f64| -> (Vec3, Vec3) {
-        let r_l = add(add(add(che_l, right_l, side * 7.2), up_l, -2.5), fwd_l, -9.2);
+        let (wx, wz) = if prof.is_chubby {
+            (10.6, -14.4)
+        } else {
+            (7.2, -9.2)
+        };
+        let r_l = add(add(add(che_l, right_l, side * wx), up_l, -2.5), fwd_l, wz);
         let tip_dx = side * (22.0 * spread) * flap_a.cos();
         let tip_dy = -1.5 + 16.0 * spread * flap_a.sin();
-        let tip_dz = -14.5 - 3.5 * flap_a.cos().abs();
+        let tip_dz = wz - 5.3 - 3.5 * flap_a.cos().abs();
         let t_l = add(add(add(che_l, right_l, tip_dx), up_l, tip_dy), fwd_l, tip_dz);
         (f.pt(r_l), f.pt(t_l))
     };
@@ -923,14 +943,29 @@ impl BipedRig {
         for i in 0..=torso_steps {
             let u = i as f64 / torso_steps as f64;
             let c = bez(sk.pelvis, sk.mid, sk.chest, u);
-            // Soft pear silhouette matching turnaround: rounder belly/pelvis, gently narrower shoulders
-            let rx = mix(12.2, 10.6, u) + (PI * u).sin() * 1.1;
-            let ry = mix(10.8, 9.2, u);
-            let rz = mix(10.6, 9.6, u) + (PI * u).sin() * 1.0;
+            let (rx, ry, rz) = if prof.is_chubby {
+                // Chubby plush torso (~80% compact chubby scale: visibly plump & cute without overpowering the head!)
+                (
+                    mix(19.0, 16.8, u) + (PI * u).sin() * 2.55,
+                    mix(11.4, 10.0, u),
+                    mix(16.5, 14.1, u) + (PI * u).sin() * 2.25,
+                )
+            } else {
+                // Soft pear silhouette matching turnaround: rounder belly/pelvis, gently narrower shoulders
+                (
+                    mix(12.2, 10.6, u) + (PI * u).sin() * 1.1,
+                    mix(10.8, 9.2, u),
+                    mix(10.6, 9.6, u) + (PI * u).sin() * 1.0,
+                )
+            };
             self.add_ell(PART_BODY, c, tx, ty, tz, rx, ry, rz);
         }
-        // Short neck connector hidden cleanly behind collar
-        self.add_ell(PART_BODY, sk.neck, tx, ty, tz, 8.2, 6.5, 8.0);
+        // Short neck connector hidden cleanly behind collar (wider on Chubby Gaetteok)
+        if prof.is_chubby {
+            self.add_ell(PART_BODY, sk.neck, tx, ty, tz, 11.2, 7.2, 10.6);
+        } else {
+            self.add_ell(PART_BODY, sk.neck, tx, ty, tz, 8.2, 6.5, 8.0);
+        }
         self.chains.push(Chain {
             part: PART_BODY,
             a: s0,
@@ -958,7 +993,7 @@ impl BipedRig {
             for i in 0..=n_seg {
                 let u = i as f64 / n_seg as f64;
                 let p = bez(arm.shoulder, arm.elbow, arm.hand, u);
-                let mut r = mix(4.6, 4.1, u);
+                let mut r = mix(4.6, 4.1, u) * if prof.is_chubby { 1.08 } else { 1.0 };
                 if is_punch {
                     // Elastic rubber-hose stretch tapers slightly mid-arm and balloons into a bold punchy fist!
                     if u > 0.74 {
@@ -985,7 +1020,7 @@ impl BipedRig {
             for i in 0..=n_seg {
                 let u = i as f64 / n_seg as f64;
                 let p = bez(leg.hip, leg.knee, foot_c, u);
-                let r = mix(5.5, 4.7, u);
+                let r = mix(5.5, 4.7, u) * if prof.is_chubby { 1.08 } else { 1.0 };
                 self.add_sphere(part_id, p, r);
             }
             self.chains.push(Chain {
@@ -1017,6 +1052,11 @@ impl BipedRig {
         let sd = prof.skull_dim;
         let h0 = self.n;
         self.add_ell(PART_SKULL, sk.head, hx, hy, hz, sd[0], sd[1], sd[2]);
+        if prof.is_chubby {
+            // Trimmer overhanging double-chin sphere still cleanly hiding the front collar
+            let chin_c = sk.hp(0.0, -12.2, 4.3);
+            self.add_ell(PART_SKULL, chin_c, hx, hy, hz, 15.0, 9.6, 13.8);
+        }
         self.chains.push(Chain {
             part: PART_SKULL,
             a: h0,
@@ -1984,8 +2024,11 @@ impl BipedRig {
     ) {
         let (center, col_x, _neck_up, col_z) = Self::collar_frame(sk);
         let center_d = project(center).depth;
-        let rx = 9.8;
-        let rz = 9.4;
+        let (rx, rz) = if prof.is_chubby {
+            (11.6, 11.0)
+        } else {
+            (9.8, 9.4)
+        };
         const N: usize = 48;
         let skip_body_and_skull = (1u32 << PART_BODY) | (1u32 << PART_SKULL);
         let only_skull_skip = !(1u32 << PART_SKULL);
@@ -2135,10 +2178,14 @@ impl BipedRig {
                     } else {
                         0.0
                     };
-                    // Head occludes the collar whenever the head genuinely sits in front of the neck
+                    // Head & overhanging double-chin occlude the collar cleanly whenever in front of the neck
                     let occ_skull = self.depth_at(u, v, only_skull_skip);
                     let m_skull = if occ_skull > -1e8 {
-                        smooth(occ_skull - col_depth, 1.8, 3.2)
+                        if prof.is_chubby {
+                            smooth(occ_skull - col_depth, 0.1, 1.2)
+                        } else {
+                            smooth(occ_skull - col_depth, 1.8, 3.2)
+                        }
                     } else {
                         0.0
                     };
@@ -2175,9 +2222,11 @@ impl BipedRig {
         let is_silver = bell_style == BellStyle::Silver;
         let is_doknyang = !prof.is_light;
         let (center, col_x, neck_up, col_z) = Self::collar_frame(sk);
-        let rz = 9.4;
+        let rz = if prof.is_chubby { 13.6 } else { 9.4 };
         let (r_bell, r_clasp, bell_z_off, bell_y_off, clasp_z_off) = if is_doknyang {
             (4.02, 1.36, 2.35, -4.20, 1.32)
+        } else if prof.is_chubby {
+            (3.05, 1.12, 3.20, -4.90, 1.60)
         } else {
             (3.05, 1.12, 1.85, -3.30, 1.15)
         };
@@ -2951,6 +3000,7 @@ impl BipedRig {
         ctx: &mut Canvas2d,
         sk: &Skeleton,
         pose: &Pose,
+        prof: &CharacterProfile,
         wing_style: WingStyle,
         sticker_col: Option<Rgba>,
         pass: WingPass,
@@ -2960,7 +3010,7 @@ impl BipedRig {
             return;
         }
         if wing_style == WingStyle::Black {
-            self.draw_devil_wings(ctx, sk, pose, sticker_col, pass);
+            self.draw_devil_wings(ctx, sk, pose, prof, sticker_col, pass);
             return;
         }
         let flap = pose.wings.flap;
@@ -3006,9 +3056,14 @@ impl BipedRig {
 
         let r_scale = spread.clamp(0.75, 1.25);
         let mut wings: Vec<WingGeom> = Vec::with_capacity(2);
+        let (w_rx, w_rz) = if prof.is_chubby {
+            (10.2, -14.2)
+        } else {
+            (6.0, -9.0)
+        };
         for side in [1.0_f64, -1.0_f64] {
-            // Attach cleanly onto the back surface of the torso (`z = -9.0`) with natural backward sweep
-            let root = sk.tp(sk.chest, side * 6.0, -4.0, -9.0);
+            // Attach cleanly onto the back surface of the torso with natural backward sweep
+            let root = sk.tp(sk.chest, side * w_rx, -4.0, w_rz);
             let out_dir = nrm(
                 add(
                     add(
@@ -3375,6 +3430,7 @@ impl BipedRig {
         ctx: &mut Canvas2d,
         sk: &Skeleton,
         pose: &Pose,
+        prof: &CharacterProfile,
         sticker_col: Option<Rgba>,
         pass: WingPass,
     ) {
@@ -3398,8 +3454,13 @@ impl BipedRig {
         }
 
         let mut wings: Vec<DevilWing> = Vec::with_capacity(2);
+        let (dw_rx, dw_rz) = if prof.is_chubby {
+            (10.0, -14.2)
+        } else {
+            (5.8, -9.0)
+        };
         for side in [1.0_f64, -1.0_f64] {
-            let root = sk.tp(sk.chest, side * 5.8, -2.8, -9.0);
+            let root = sk.tp(sk.chest, side * dw_rx, -2.8, dw_rz);
             let out_dir = nrm(
                 add(
                     add(
@@ -3959,10 +4020,10 @@ impl BipedRig {
         let al0 = ctx.global_alpha();
         ctx.set_round_caps_joins();
 
-        // Wide-set adorable chibi eyes matching turnaround!
-        let eye_az = 0.44;
-        let eye_el = -0.04;
-        let eye_r = 3.75;
+        // Wide-set adorable chibi eyes (low chibi height on 뚱떡이 so eyes & glasses sit cozily close to the mouth!)
+        let eye_az = if prof.is_chubby { 0.43 } else { 0.44 };
+        let eye_el = if prof.is_chubby { -0.06 } else { -0.04 };
+        let eye_r = if prof.is_chubby { 3.45 } else { 3.75 };
 
         for side in [1.0_f64, -1.0_f64] {
             let d_fn = self.face_decal(
@@ -4101,7 +4162,8 @@ impl BipedRig {
         ctx.set_global_alpha(al0);
 
         // Mouth: `:D` wide grinning open mouth, O-mouth (yawn/shout), or character default (`—` / `:3`)!
-        let m_fn = self.face_decal(sk, sd, look_x * 0.06, -0.26 + look_y * 0.05);
+        let mouth_el = if prof.is_chubby { -0.36 } else { -0.26 };
+        let m_fn = self.face_decal(sk, sd, look_x * 0.06, mouth_el + look_y * 0.05);
         let mc = m_fn(0.0, 0.0);
         if mc.ok {
             let vis = smooth(mc.f, 0.06, 0.25);
@@ -4247,10 +4309,11 @@ impl BipedRig {
                 ctx.set_stroke_style(Rgba::from_hex(prof.mouth_line_hex));
                 match prof.mouth_style {
                     MouthStyle::FlatBar => {
-                        // Signature Gaetteok straight horizontal dash `—`
-                        ctx.set_line_width(2.2);
-                        let p0 = m_fn(-4.3, 0.0);
-                        let p1 = m_fn(4.3, 0.0);
+                        // Signature Gaetteok straight horizontal dash `—` (slightly wider & sleeker on Chubby Gaetteok!)
+                        let (mw, lw) = if prof.is_chubby { (5.8, 1.85) } else { (4.3, 2.2) };
+                        ctx.set_line_width(lw);
+                        let p0 = m_fn(-mw, 0.0);
+                        let p1 = m_fn(mw, 0.0);
                         if p0.ok && p1.ok {
                             ctx.begin_path();
                             ctx.move_to(p0.u, p0.v);
@@ -4288,6 +4351,213 @@ impl BipedRig {
                 }
             }
             ctx.set_global_alpha(al0);
+        }
+
+        // Chubby Gaetteok signature double-chin crease (`︶`) + crooked hand-drawn wire glasses!
+        if prof.is_chubby {
+            let (se_v, ce_v) = ELEVATION.sin_cos();
+            let view_dir = v3(0.0, se_v, ce_v);
+            let skip_skull = 1u32 << PART_SKULL;
+            let to_world_dir = |v: Vec3| -> Vec3 {
+                nrm_z(v3(
+                    sk.head_axes.x.x * v.x + sk.head_axes.y.x * v.y + sk.head_axes.z.x * v.z,
+                    sk.head_axes.x.y * v.x + sk.head_axes.y.y * v.y + sk.head_axes.z.y * v.z,
+                    sk.head_axes.x.z * v.x + sk.head_axes.y.z * v.y + sk.head_axes.z.z * v.z,
+                ))
+            };
+
+            // 1) Delicate, subtle double-chin fold line projected low on the trimmer overhanging chin sphere
+            let mut chin_pts: Vec<ProjPt> = Vec::with_capacity(25);
+            let mut chin_vis: f64 = 0.0;
+            for i in 0..=24 {
+                let t = (i as f64 / 24.0) * 2.0 - 1.0;
+                let lx = t * 10.8 - 0.2;
+                let ly = -16.8 + t * t * 3.8;
+                let dy_c = ly + 12.2;
+                let rem = (1.0 - (lx / 15.0).powi(2) - (dy_c / 9.6).powi(2)).max(0.02);
+                let lz = 4.3 + 13.8 * rem.sqrt();
+                let n_loc = nrm(
+                    v3(
+                        lx / (15.0 * 15.0),
+                        dy_c / (9.6 * 9.6),
+                        (lz - 4.3) / (13.8 * 13.8),
+                    ),
+                    v3(0.0, 0.0, 1.0),
+                );
+                let wn = to_world_dir(n_loc);
+                let fv = dot(wn, view_dir);
+                let q = project(sk.hp(lx, ly, lz));
+                let occ = self.depth_at(q.x, q.y, skip_skull);
+                if fv > 0.04 && occ < q.depth + 1.8 {
+                    chin_pts.push(q);
+                    chin_vis = chin_vis.max(fv);
+                }
+            }
+            if chin_pts.len() >= 4 {
+                let vis = smooth(chin_vis, 0.04, 0.22);
+                // Very soft warm shading rim under the double-chin fold
+                ctx.set_global_alpha(al0 * vis * 0.22);
+                ctx.set_stroke_style(Rgba::from_hex(prof.rim_hex));
+                ctx.set_line_width(1.9);
+                ctx.begin_path();
+                ctx.move_to(chin_pts[0].x, chin_pts[0].y + 0.9);
+                for p in &chin_pts[1..] {
+                    ctx.line_to(p.x, p.y + 0.9);
+                }
+                ctx.stroke();
+
+                // Soft, pale warm-taupe double-chin contour line
+                ctx.set_global_alpha(al0 * vis * 0.38);
+                ctx.set_stroke_style(Rgba::from_hex(0xACA098));
+                ctx.set_line_width(0.98);
+                ctx.begin_path();
+                ctx.move_to(chin_pts[0].x, chin_pts[0].y);
+                for p in &chin_pts[1..] {
+                    ctx.line_to(p.x, p.y);
+                }
+                ctx.stroke();
+            }
+
+            // 2) Crooked hand-drawn wire glasses (`삐뚤빼뚤한 선 안경`) in true 3D around the skull!
+            let proj_glass = |lx: f64, ly: f64, lz_hint: Option<f64>, lift: f64, f_min: f64| -> Option<ProjPt> {
+                let (sx, sy, sz) = if let Some(lz) = lz_hint {
+                    let r_s = ((lx / sd[0]).powi(2) + (ly / sd[1]).powi(2) + (lz / sd[2]).powi(2))
+                        .sqrt()
+                        .max(1e-6);
+                    (lx / r_s, ly / r_s, lz / r_s)
+                } else {
+                    let rem = (1.0 - (lx / sd[0]).powi(2) - (ly / sd[1]).powi(2)).max(0.01);
+                    (lx, ly, sd[2] * rem.sqrt())
+                };
+                let n_loc = nrm(
+                    v3(
+                        sx / (sd[0] * sd[0]),
+                        sy / (sd[1] * sd[1]),
+                        sz / (sd[2] * sd[2]),
+                    ),
+                    v3(0.0, 0.0, 1.0),
+                );
+                let wn = to_world_dir(n_loc);
+                let fv = dot(wn, view_dir);
+                if fv < f_min {
+                    return None;
+                }
+                let p_out = add(sk.hp(sx, sy, sz), wn, lift);
+                let q = project(p_out);
+                let occ = self.depth_at(q.x, q.y, 0);
+                if occ > q.depth + 1.15 {
+                    return None;
+                }
+                Some(q)
+            };
+
+            let stroke_poly_3d = |ctx: &mut Canvas2d, pts: &[Option<ProjPt>], closed: bool| {
+                let n = pts.len();
+                if n < 2 {
+                    return;
+                }
+                ctx.begin_path();
+                let mut open = false;
+                let total = if closed { n + 1 } else { n };
+                for idx in 0..total {
+                    if let Some(q) = pts[idx % n] {
+                        if !open {
+                            ctx.move_to(q.x, q.y);
+                            open = true;
+                        } else {
+                            ctx.line_to(q.x, q.y);
+                        }
+                    } else if open {
+                        ctx.stroke();
+                        ctx.begin_path();
+                        open = false;
+                    }
+                }
+                if open {
+                    ctx.stroke();
+                }
+            };
+
+            let build_wobbly_lens = |cx: f64,
+                                     cy: f64,
+                                     rx: f64,
+                                     ry: f64,
+                                     tilt: f64,
+                                     phase: f64|
+             -> Vec<Option<ProjPt>> {
+                const N_LENS: usize = 30;
+                let (st, ct) = tilt.sin_cos();
+                let mut out = Vec::with_capacity(N_LENS);
+                for i in 0..N_LENS {
+                    let a = (i as f64 / N_LENS as f64) * TAU;
+                    let ca = a.cos();
+                    let sa = a.sin();
+                    // Generous hand-drawn rounded-rectangle squircle with unmistakable wobbly crookedness
+                    let bx = ca.signum() * ca.abs().powf(0.58);
+                    let by = sa.signum() * sa.abs().powf(0.58);
+                    let wx = rx
+                        * (1.0
+                            + 0.072 * (2.0 * a + phase).sin()
+                            - 0.052 * (3.0 * a - phase).cos()
+                            + 0.032 * (5.0 * a + phase).sin());
+                    let wy = ry
+                        * (1.0
+                            - 0.064 * (2.0 * a - phase * 0.7).cos()
+                            + 0.054 * (3.0 * a + phase).sin()
+                            - 0.028 * (4.0 * a - phase).cos());
+                    let ux = bx * wx;
+                    let uy = by * wy;
+                    let lx = cx + ux * ct - uy * st;
+                    let ly = cy + ux * st + uy * ct;
+                    out.push(proj_glass(lx, ly, None, 1.25, -0.02));
+                }
+                out
+            };
+
+            // Viewer-left lens (`x < 0`): lowered snugly around low chibi eyes right above/along the mouth
+            let left_lens = build_wobbly_lens(-9.6, -0.55, 6.2, 5.25, 0.11, 0.65);
+            // Viewer-right lens (`x > 0`): slightly lower, wider & tilted slightly clockwise (matching sketch!)
+            let right_lens = build_wobbly_lens(9.4, -1.65, 6.85, 4.85, -0.07, 2.15);
+
+            // Slightly crooked nose bridge connecting the two uneven lenses
+            let mut bridge_pts: Vec<Option<ProjPt>> = Vec::with_capacity(7);
+            for i in 0..=6 {
+                let u = i as f64 / 6.0;
+                let lx = mix(-3.35, 2.55, u);
+                let ly = mix(-0.65, -1.45, u) - (u * PI).sin() * 0.28;
+                bridge_pts.push(proj_glass(lx, ly, None, 1.30, -0.02));
+            }
+
+            // Straight horizontal temple arms (gently pre-sloped to compensate 22° camera elevation!)
+            let mut arm_l_pts: Vec<Option<ProjPt>> = Vec::with_capacity(9);
+            let mut arm_r_pts: Vec<Option<ProjPt>> = Vec::with_capacity(9);
+            for i in 0..=8 {
+                let u = i as f64 / 8.0;
+                // Viewer-left arm (`x < 0`): straight back from upper-outer left lens to left ear base
+                let az_l = mix(-0.77, -1.52, u);
+                let lx_l = sd[0] * az_l.sin();
+                let lz_l = sd[2] * az_l.cos();
+                let ly_l = mix(0.75, -1.15, u) + (u * PI).sin() * 0.18;
+                arm_l_pts.push(proj_glass(lx_l, ly_l, Some(lz_l), 1.20, -0.14));
+
+                // Viewer-right arm (`x > 0`): straight back from upper-outer right lens to right ear base
+                let az_r = mix(0.79, 1.52, u);
+                let lx_r = sd[0] * az_r.sin();
+                let lz_r = sd[2] * az_r.cos();
+                let ly_r = mix(-0.45, -1.75, u) - (u * PI).sin() * 0.16;
+                arm_r_pts.push(proj_glass(lx_r, ly_r, Some(lz_r), 1.20, -0.14));
+            }
+
+            ctx.set_global_alpha(al0);
+            ctx.set_stroke_style(Rgba::from_hex(0x1B1816));
+            ctx.set_round_caps_joins();
+            ctx.set_line_width(1.28);
+            stroke_poly_3d(ctx, &left_lens, true);
+            stroke_poly_3d(ctx, &right_lens, true);
+            ctx.set_line_width(1.18);
+            stroke_poly_3d(ctx, &bridge_pts, false);
+            stroke_poly_3d(ctx, &arm_l_pts, false);
+            stroke_poly_3d(ctx, &arm_r_pts, false);
         }
 
         // Forehead loading spinner
@@ -5992,7 +6262,7 @@ impl BipedRig {
         if opts.outline {
             if let Some(sc) = sticker_col {
                 if opts.wings.is_enabled() {
-                    self.draw_wings(ctx, &sk, pose, opts.wings, Some(sc), WingPass::Outline);
+                    self.draw_wings(ctx, &sk, pose, &prof, opts.wings, Some(sc), WingPass::Outline);
                 }
                 ctx.set_fill_style(sc);
                 let out_loops = Self::trace_buf(
@@ -6025,7 +6295,7 @@ impl BipedRig {
 
         // Back wings & behind-head accessory brim
         if opts.wings.is_enabled() {
-            self.draw_wings(ctx, &sk, pose, opts.wings, sticker_col, WingPass::Behind);
+            self.draw_wings(ctx, &sk, pose, &prof, opts.wings, sticker_col, WingPass::Behind);
         }
         self.draw_accessory(
             ctx,
@@ -6064,7 +6334,7 @@ impl BipedRig {
         self.draw_collar(ctx, &sk, &prof, &fur_loops);
         self.draw_collar_bell(ctx, &sk, &prof, bell_style, opts.hat_sway, sticker_col, false);
         if opts.wings.is_enabled() {
-            self.draw_wings(ctx, &sk, pose, opts.wings, sticker_col, WingPass::Front);
+            self.draw_wings(ctx, &sk, pose, &prof, opts.wings, sticker_col, WingPass::Front);
         }
         self.draw_accessory(
             ctx,
@@ -6840,6 +7110,7 @@ pub fn render_avatar_canvas(
     pose.root.yaw = -0.18;
     let (ix, iy, iscale) = match ch {
         CharacterId::Gaetteok | CharacterId::GaetteokBlueBell => (16.2, 34.5, 0.42),
+        CharacterId::GaetteokChubby => (16.2, 34.0, 0.39),
         CharacterId::Doknyang => (16.2, 37.5, 0.42),
     };
     rig.draw(

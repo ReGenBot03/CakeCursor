@@ -175,6 +175,8 @@ pub enum CharacterId {
     Gaetteok,
     /// 1-2번 강아지 '개떡이' (파란 목줄 + 은색 방울) — soft mochi-cream puppy, blue collar with small silver bell.
     GaetteokBlueBell,
+    /// 1-3번 강아지 '개떡이 (뚱뚱)' — extra-chubby mochi-cream puppy with plump torso, overhanging double-chin sphere hiding the collar, and crooked hand-drawn wire glasses!
+    GaetteokChubby,
     /// 2번 고양이 '독냥이' — sleek black cat, tall rounded ears with character-right bent tip, red collar with gold bell, `:3` mouth, S-curved tail.
     Doknyang,
 }
@@ -216,7 +218,7 @@ impl BellStyle {
 
     pub const fn default_for(ch: CharacterId) -> Self {
         match ch {
-            CharacterId::Gaetteok => BellStyle::None,
+            CharacterId::Gaetteok | CharacterId::GaetteokChubby => BellStyle::None,
             CharacterId::GaetteokBlueBell => BellStyle::Silver,
             CharacterId::Doknyang => BellStyle::Gold,
         }
@@ -274,6 +276,7 @@ pub struct CharacterProfile {
     pub fur_hex: u32,
     pub rim_hex: u32,
     pub is_light: bool,
+    pub is_chubby: bool,
     pub collar_hex: u32,
     pub collar_bell: BellStyle,
     pub eye_fill_hex: u32,
@@ -291,11 +294,12 @@ pub struct CharacterProfile {
 
 impl CharacterId {
     /// Canonical multi-character priority & UI table order:
-    /// Cursor -> 독냥이 -> 개떡이 (파란줄) -> 개떡이 (회색줄)
-    pub const ALL: [CharacterId; 3] = [
+    /// Cursor -> 독냥이 -> 개떡이 (파란줄) -> 개떡이 (회색줄) -> 개떡이 (뚱뚱)
+    pub const ALL: [CharacterId; 4] = [
         CharacterId::Doknyang,
         CharacterId::GaetteokBlueBell,
         CharacterId::Gaetteok,
+        CharacterId::GaetteokChubby,
     ];
 
     pub const fn slot_index(self) -> usize {
@@ -303,6 +307,7 @@ impl CharacterId {
             CharacterId::Doknyang => 0,
             CharacterId::GaetteokBlueBell => 1,
             CharacterId::Gaetteok => 2,
+            CharacterId::GaetteokChubby => 3,
         }
     }
 
@@ -310,6 +315,7 @@ impl CharacterId {
         match self {
             CharacterId::Gaetteok => "gaetteok",
             CharacterId::GaetteokBlueBell => "gaetteok_blue",
+            CharacterId::GaetteokChubby => "gaetteok_chubby",
             CharacterId::Doknyang => "doknyang",
         }
     }
@@ -319,6 +325,9 @@ impl CharacterId {
             "gaetteok" | "gaetteok_gray" | "dog" | "1" => Some(CharacterId::Gaetteok),
             "gaetteok_blue" | "gaetteok_bell" | "gaetteok_blue_bell" | "dog_blue" => {
                 Some(CharacterId::GaetteokBlueBell)
+            }
+            "gaetteok_chubby" | "chubby" | "fat" | "ddungtteok" | "4" => {
+                Some(CharacterId::GaetteokChubby)
             }
             "doknyang" | "cat" | "2" => Some(CharacterId::Doknyang),
             _ => None,
@@ -330,6 +339,7 @@ impl CharacterId {
             CharacterId::Doknyang => "독냥이",
             CharacterId::GaetteokBlueBell => "개떡이 (파란줄)",
             CharacterId::Gaetteok => "개떡이 (회색줄)",
+            CharacterId::GaetteokChubby => "뚱떡이",
         }
     }
 
@@ -344,6 +354,7 @@ impl CharacterId {
     pub fn short_name(self) -> &'static str {
         match self {
             CharacterId::Gaetteok | CharacterId::GaetteokBlueBell => "개떡이",
+            CharacterId::GaetteokChubby => "뚱떡이",
             CharacterId::Doknyang => "독냥이",
         }
     }
@@ -351,21 +362,25 @@ impl CharacterId {
     pub fn voice_rate(self) -> f64 {
         match self {
             CharacterId::Gaetteok | CharacterId::GaetteokBlueBell => 0.94,
+            CharacterId::GaetteokChubby => 0.86,
             CharacterId::Doknyang => 1.12,
         }
     }
 
     pub fn bubble_words(self) -> (&'static str, &'static str) {
         match self {
-            CharacterId::Gaetteok | CharacterId::GaetteokBlueBell | CharacterId::Doknyang => {
-                ("&*%$♡!", "&*%$♡!")
-            }
+            CharacterId::Gaetteok
+            | CharacterId::GaetteokBlueBell
+            | CharacterId::GaetteokChubby
+            | CharacterId::Doknyang => ("&*%$♡!", "&*%$♡!"),
         }
     }
 
     pub fn tray_bg_hex(self) -> u32 {
         match self {
-            CharacterId::Gaetteok | CharacterId::GaetteokBlueBell => 0x262C38,
+            CharacterId::Gaetteok
+            | CharacterId::GaetteokBlueBell
+            | CharacterId::GaetteokChubby => 0x262C38,
             CharacterId::Doknyang => 0xEFE8D6,
         }
     }
@@ -377,6 +392,7 @@ impl CharacterId {
                 fur_hex: 0xFDF7F4,
                 rim_hex: 0xD5C4BB,
                 is_light: true,
+                is_chubby: false,
                 collar_hex: 0xB4B8C0,
                 collar_bell: BellStyle::None,
                 eye_fill_hex: 0x1D1816,
@@ -402,6 +418,7 @@ impl CharacterId {
                 fur_hex: 0xFDF7F4,
                 rim_hex: 0xD5C4BB,
                 is_light: true,
+                is_chubby: false,
                 collar_hex: 0x4D96E6,
                 collar_bell: BellStyle::Silver,
                 eye_fill_hex: 0x1D1816,
@@ -422,10 +439,38 @@ impl CharacterId {
                 skull_dim: [22.8, 17.8, 18.6],
                 spin: [[74, 82, 98], [210, 215, 224]],
             },
+            CharacterId::GaetteokChubby => CharacterProfile {
+                // Extra-chubby ivory-cream mochi Gaetteok with wide torso, overhanging double-chin
+                // sphere covering the collar, and crooked hand-drawn wire glasses!
+                fur_hex: 0xFDF7F4,
+                rim_hex: 0xD5C4BB,
+                is_light: true,
+                is_chubby: true,
+                collar_hex: 0xB4B8C0,
+                collar_bell: BellStyle::None,
+                eye_fill_hex: 0x1D1816,
+                eye_ring_hex: None,
+                eye_shine: false,
+                lid_hex: 0x2D2522,
+                mouth_line_hex: 0x1E1816,
+                mouth_open_hex: 0x3D2322,
+                mouth_style: MouthStyle::FlatBar,
+                ear_kind: EarKind::FloppyDog,
+                tail: TailSpec {
+                    len: 21.5,
+                    r0: 4.1,
+                    r_mid: 3.6,
+                    r1: 2.0,
+                    s_curve: false,
+                },
+                skull_dim: [22.8, 17.8, 18.6],
+                spin: [[74, 82, 98], [210, 215, 224]],
+            },
             CharacterId::Doknyang => CharacterProfile {
                 fur_hex: 0x212329,
                 rim_hex: 0x6C748A,
                 is_light: false,
+                is_chubby: false,
                 collar_hex: 0xC62626,
                 collar_bell: BellStyle::Gold,
                 eye_fill_hex: 0x0B0C10,
@@ -484,7 +529,9 @@ impl WingStyle {
     pub const fn default_for(ch: CharacterId) -> Self {
         match ch {
             CharacterId::Doknyang => WingStyle::White,
-            CharacterId::Gaetteok | CharacterId::GaetteokBlueBell => WingStyle::None,
+            CharacterId::Gaetteok
+            | CharacterId::GaetteokBlueBell
+            | CharacterId::GaetteokChubby => WingStyle::None,
         }
     }
 }
@@ -611,7 +658,7 @@ pub enum ToyKind {
     Apple = 2,
     Acorn = 3,
     SoccerBall = 4,
-    Clam = 5,
+    StarCandy = 5,
 }
 
 impl ToyKind {
@@ -621,7 +668,7 @@ impl ToyKind {
         ToyKind::Apple,
         ToyKind::Acorn,
         ToyKind::SoccerBall,
-        ToyKind::Clam,
+        ToyKind::StarCandy,
     ];
 
     pub fn as_key(self) -> &'static str {
@@ -631,7 +678,7 @@ impl ToyKind {
             ToyKind::Apple => "apple",
             ToyKind::Acorn => "acorn",
             ToyKind::SoccerBall => "soccer",
-            ToyKind::Clam => "clam",
+            ToyKind::StarCandy => "star_candy",
         }
     }
 
@@ -642,7 +689,7 @@ impl ToyKind {
             "apple" => Some(ToyKind::Apple),
             "acorn" => Some(ToyKind::Acorn),
             "soccer" | "soccer_ball" | "carrot" => Some(ToyKind::SoccerBall),
-            "clam" | "shell" => Some(ToyKind::Clam),
+            "star_candy" | "starcandy" | "konpeito" => Some(ToyKind::StarCandy),
             _ => None,
         }
     }
@@ -654,7 +701,7 @@ impl ToyKind {
             ToyKind::Apple => "Red Apple",
             ToyKind::Acorn => "Acorn",
             ToyKind::SoccerBall => "Soccer Ball",
-            ToyKind::Clam => "Clam",
+            ToyKind::StarCandy => "Star Candy",
         }
     }
 
@@ -665,7 +712,7 @@ impl ToyKind {
             ToyKind::Apple => "사과",
             ToyKind::Acorn => "도토리",
             ToyKind::SoccerBall => "축구공",
-            ToyKind::Clam => "조개",
+            ToyKind::StarCandy => "별사탕",
         }
     }
 
@@ -754,14 +801,14 @@ impl CharacterSlotConfig {
                 bell_style: BellStyle::Silver,
                 wings: WingStyle::White,
                 outline_style: OutlineStyle::White,
-                scale: 1.40,
+                scale: 1.60,
             },
             CharacterId::GaetteokBlueBell => Self {
                 enabled: true,
                 accessory: Accessory::SantaHat,
                 bell_style: BellStyle::Silver,
                 wings: WingStyle::None,
-                outline_style: OutlineStyle::WindowTheme,
+                outline_style: OutlineStyle::Black,
                 scale: 1.20,
             },
             CharacterId::Gaetteok => Self {
@@ -769,8 +816,16 @@ impl CharacterSlotConfig {
                 accessory: Accessory::LeafSprout,
                 bell_style: BellStyle::Silver,
                 wings: WingStyle::None,
-                outline_style: OutlineStyle::WindowTheme,
+                outline_style: OutlineStyle::Black,
                 scale: 1.00,
+            },
+            CharacterId::GaetteokChubby => Self {
+                enabled: true,
+                accessory: Accessory::None,
+                bell_style: BellStyle::None,
+                wings: WingStyle::None,
+                outline_style: OutlineStyle::Black,
+                scale: 1.20,
             },
         }
     }

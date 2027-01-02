@@ -1542,50 +1542,170 @@ impl YarnBall {
                 ctx.set_line_width(1.1);
                 ctx.stroke();
             }
-            ToyKind::Clam => {
-                if let Some(sticker_col) = self.sticker_col {
-                    ctx.begin_path();
-                    ctx.arc(ox, oy, r + 3.4, 0.0, TAU);
-                    ctx.set_fill_style(sticker_col);
-                    ctx.fill();
+            ToyKind::StarCandy => {
+                // 3D Konpeito / 별사탕 (`#DCCA93`): 12 icosahedron sugar-crystal spikes tumbling in true 3D!
+                let phi = (1.0 + 5.0_f64.sqrt()) * 0.5;
+                let inv_l = 1.0 / (1.0 + phi * phi).sqrt();
+                let a = inv_l;
+                let b = phi * inv_l;
+                let raw_dirs: [[f64; 3]; 12] = [
+                    [0.0, a, b],
+                    [0.0, -a, b],
+                    [0.0, a, -b],
+                    [0.0, -a, -b],
+                    [a, b, 0.0],
+                    [-a, b, 0.0],
+                    [a, -b, 0.0],
+                    [-a, -b, 0.0],
+                    [b, 0.0, a],
+                    [-b, 0.0, a],
+                    [b, 0.0, -a],
+                    [-b, 0.0, -a],
+                ];
+
+                struct CandyBump {
+                    bx: f64,
+                    by: f64,
+                    tx: f64,
+                    ty: f64,
+                    vis: f64,
+                    lit: f64,
                 }
-                ctx.begin_path();
-                ctx.arc(ox, oy, r, 0.0, TAU);
-                ctx.set_fill_style(Rgba::from_hex(0x88CFE8));
-                ctx.fill();
-                ctx.save();
-                ctx.clip();
-                ctx.set_stroke_style(Rgba::from_hex(0x539FBC));
-                ctx.set_line_width((r * 0.075).max(1.1));
-                ctx.begin_path();
-                for side in [0.0_f64, PI] {
-                    for k in -3..=3 {
-                        let ang = side + k as f64 * 0.40;
-                        let mut on = false;
-                        for j in -12..=12 {
-                            let lat = (j as f64 / 12.0) * PI * 0.48;
-                            let p = [lat.cos() * ang.sin(), lat.sin(), lat.cos() * ang.cos()];
-                            let v = rot_m(p);
-                            let (px, py, vis) = proj(v);
-                            if vis < 0.0 {
-                                on = false;
-                                continue;
-                            }
-                            if on {
-                                ctx.line_to(px, py);
-                            } else {
-                                ctx.move_to(px, py);
-                            }
-                            on = true;
+                let light = [-0.42_f64, 0.62, 0.66];
+                let core_r = r * 0.72;
+                let base_r = r * 0.42;
+                let tip_r = r * 0.21;
+
+                let mut bumps: Vec<CandyBump> = Vec::with_capacity(12);
+                for &d0 in &raw_dirs {
+                    let v = rot_m(d0);
+                    let (bx, by, _) = proj([v[0] * 0.42, v[1] * 0.42, v[2] * 0.42]);
+                    let (tx, ty, vis) = proj([v[0] * 0.87, v[1] * 0.87, v[2] * 0.87]);
+                    let lit = (v[0] * light[0] + v[1] * light[1] + v[2] * light[2]).clamp(-1.0, 1.0);
+                    bumps.push(CandyBump {
+                        bx,
+                        by,
+                        tx,
+                        ty,
+                        vis,
+                        lit,
+                    });
+                }
+
+                // Helper to draw a smooth rounded sugar-spike capsule/cone from `(bx,by,rb)` to `(tx,ty,rt)`
+                let trace_spike = |ctx: &mut Canvas2d,
+                                   bx: f64,
+                                   by: f64,
+                                   rb: f64,
+                                   tx: f64,
+                                   ty: f64,
+                                   rt: f64| {
+                    let dx = tx - bx;
+                    let dy = ty - by;
+                    let dist = dx.hypot(dy);
+                    if dist <= (rb - rt).abs() + 0.35 {
+                        let rad = rb.max(rt);
+                        let cx = if rb >= rt { bx } else { tx };
+                        let cy = if rb >= rt { by } else { ty };
+                        ctx.begin_path();
+                        ctx.arc(cx, cy, rad, 0.0, TAU);
+                        return;
+                    }
+                    let ang = dy.atan2(dx);
+                    let cos_t = ((rb - rt) / dist).clamp(-0.98, 0.98);
+                    let spread = cos_t.acos();
+                    ctx.begin_path();
+                    ctx.arc(bx, by, rb, ang + spread, ang + TAU - spread);
+                    ctx.arc(tx, ty, rt, ang - spread, ang + spread);
+                    ctx.close_path();
+                };
+
+                // 1) Custom star-shaped sticker outline wrapping every protruding sugar spike in 3D!
+                if let Some(sticker_col) = self.sticker_col {
+                    let pad = 3.1;
+                    ctx.set_fill_style(sticker_col);
+                    ctx.begin_path();
+                    ctx.arc(ox, oy, core_r + pad, 0.0, TAU);
+                    ctx.fill();
+                    for bm in &bumps {
+                        trace_spike(ctx, bm.bx, bm.by, base_r + pad, bm.tx, bm.ty, tip_r + pad);
+                        ctx.fill();
+                    }
+                }
+
+                // 2) Painter-sort all 12 spikes + central core back-to-front by exact 3D depth `vis`
+                //    `idx = 12` represents the central sugar core (`depth = 0.0`)
+                let mut order: Vec<(f64, usize)> = Vec::with_capacity(13);
+                for (i, bm) in bumps.iter().enumerate() {
+                    order.push((bm.vis, i));
+                }
+                order.push((0.0, 12));
+                order.sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap_or(std::cmp::Ordering::Equal));
+
+                // Exact `#DCCA93` = RGB(220, 202, 147) shaded across warm honey-butter tones
+                let shade_candy = |lit: f64| -> Rgba {
+                    let t = (lit * 0.5 + 0.5).clamp(0.0, 1.0);
+                    let (cr, cg, cb) = if t < 0.52 {
+                        let k = t / 0.52;
+                        (
+                            176.0 + (220.0 - 176.0) * k,
+                            154.0 + (202.0 - 154.0) * k,
+                            96.0 + (147.0 - 96.0) * k,
+                        )
+                    } else {
+                        let k = (t - 0.52) / 0.48;
+                        (
+                            220.0 + (244.0 - 220.0) * k,
+                            202.0 + (234.0 - 202.0) * k,
+                            147.0 + (196.0 - 147.0) * k,
+                        )
+                    };
+                    Rgba::rgb(cr.round() as u8, cg.round() as u8, cb.round() as u8)
+                };
+
+                for &(_, idx) in &order {
+                    if idx == 12 {
+                        // Central core sphere (`#DCCA93` base + warm ambient shadow & top-left highlight)
+                        ctx.begin_path();
+                        ctx.arc(ox, oy, core_r, 0.0, TAU);
+                        ctx.set_fill_style(Rgba::from_hex(0xDCCA93));
+                        ctx.fill();
+                        ctx.save();
+                        ctx.clip();
+                        ctx.begin_path();
+                        ctx.arc(ox + core_r * 0.28, oy + core_r * 0.30, core_r * 0.92, 0.0, TAU);
+                        ctx.set_fill_style(Rgba::rgba(148, 126, 72, 0.24));
+                        ctx.fill();
+                        ctx.begin_path();
+                        ctx.arc(ox - core_r * 0.30, oy - core_r * 0.30, core_r * 0.58, 0.0, TAU);
+                        ctx.set_fill_style(Rgba::rgba(255, 250, 232, 0.36));
+                        ctx.fill();
+                        ctx.restore();
+                    } else {
+                        let bm = &bumps[idx];
+                        let fill_c = shade_candy(bm.lit);
+                        trace_spike(ctx, bm.bx, bm.by, base_r, bm.tx, bm.ty, tip_r);
+                        ctx.set_fill_style(fill_c);
+                        ctx.fill();
+
+                        // Crisp subtle warm sugar-ridge contour so overlapping bumps read cleanly
+                        let edge_alpha = if bm.vis > -0.10 { 0.42 } else { 0.26 };
+                        ctx.set_stroke_style(Rgba::rgba(136, 114, 62, edge_alpha));
+                        ctx.set_line_width((r * 0.042).max(0.85));
+                        ctx.stroke();
+
+                        // Frosted sugar-crystal highlight dot near the tip of front-lit bumps
+                        if bm.vis > -0.15 && bm.lit > -0.15 {
+                            let h_a = ((bm.lit + 0.15) * 0.62).clamp(0.14, 0.68) as f32;
+                            let hx = bm.tx - tip_r * 0.22;
+                            let hy = bm.ty - tip_r * 0.22;
+                            ctx.begin_path();
+                            ctx.arc(hx, hy, (tip_r * 0.52).max(1.0), 0.0, TAU);
+                            ctx.set_fill_style(Rgba::rgba(255, 253, 242, h_a));
+                            ctx.fill();
                         }
                     }
                 }
-                ctx.stroke();
-                ctx.begin_path();
-                ctx.arc(ox - r * 0.30, oy - r * 0.30, r * 0.24, 0.0, TAU);
-                ctx.set_fill_style(Rgba::rgba(255, 249, 236, 0.55));
-                ctx.fill();
-                ctx.restore();
             }
         }
         ctx.restore();

@@ -223,7 +223,7 @@ pub struct SoundEngine {
     master_vol_bits: Arc<AtomicU32>,
     stop_flag: Arc<AtomicBool>,
     worker: Option<thread::JoinHandle<()>>,
-    last_meow_at: [Option<Instant>; 3],
+    last_meow_at: [Option<Instant>; 4],
     last_pat_at: Option<Instant>,
     last_meow_idx: Option<usize>,
     rng_state: u64,
@@ -263,7 +263,7 @@ impl SoundEngine {
             master_vol_bits,
             stop_flag,
             worker,
-            last_meow_at: [None; 3],
+            last_meow_at: [None; 4],
             last_pat_at: None,
             last_meow_idx: None,
             rng_state,
@@ -450,7 +450,7 @@ impl SoundEngine {
 
     pub fn on_meow_slot(&mut self, slot: usize, loud: f64, ch: CharacterId) {
         let gain = if loud > 0.5 { 0.80 } else { 0.68 };
-        let idx = slot.min(2);
+        let idx = slot.min(3);
         let now = Instant::now();
         if let Some(prev) = self.last_meow_at[idx] {
             if now.duration_since(prev).as_secs_f64() < 0.30 {
@@ -463,7 +463,7 @@ impl SoundEngine {
     }
 
     pub fn on_stretch_yawn_slot(&mut self, slot: usize, ch: CharacterId) {
-        let idx = slot.min(2);
+        let idx = slot.min(3);
         let now = Instant::now();
         if let Some(prev) = self.last_meow_at[idx] {
             if now.duration_since(prev).as_secs_f64() < 0.35 {

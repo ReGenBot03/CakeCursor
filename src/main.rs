@@ -130,7 +130,7 @@ const TRAY_CMD_EXIT: usize = 1002;
 
 const TIMER_FRAME_ID: usize = 1;
 const FRAME_INTERVAL_MS: u32 = 16; // ~60 FPS
-const CHAR_SLOTS: usize = 3; // 0=Doknyang, 1=GaetteokBlueBell, 2=Gaetteok
+const CHAR_SLOTS: usize = 4; // 0=Doknyang, 1=GaetteokBlueBell, 2=Gaetteok, 3=GaetteokChubby
 const TOY_SLOTS: usize = 6;
 const HOLE_SLOTS: usize = 2;
 
@@ -250,7 +250,7 @@ fn shell_open_path(target: &str) {
 #[derive(Clone, Copy, Debug)]
 struct AppConfig {
     /// Per-character configs indexed by `CharacterId::slot_index()`:
-    /// `[0] = 독냥이`, `[1] = 개떡이 (파란줄)`, `[2] = 개떡이 (회색줄)`.
+    /// `[0] = 독냥이`, `[1] = 개떡이 (파란줄)`, `[2] = 개떡이 (회색줄)`, `[3] = 개떡이 (뚱뚱)`.
     slots: [CharacterSlotConfig; CHAR_SLOTS],
     transparent_while_typing: bool,
     fade_on_cursor_hover: bool,
@@ -262,14 +262,16 @@ struct AppConfig {
 
 impl Default for AppConfig {
     fn default() -> Self {
-        let active_toys = ToySet::empty();
+        let mut active_toys = ToySet::empty();
+        active_toys.set(ToyKind::Yarn, true);
+        active_toys.set(ToyKind::StarCandy, true);
         let slots = CharacterId::ALL.map(CharacterSlotConfig::default_for);
         Self {
             slots,
             transparent_while_typing: false,
             fade_on_cursor_hover: true,
-            sound_enabled: false,
-            sound_volume: 0.0,
+            sound_enabled: true,
+            sound_volume: 0.25,
             active_toys,
             pause_hotkey: PauseHotkey::default(),
         }
@@ -610,10 +612,16 @@ fn compute_stopped_formation(
     }
 
     let mut s_side = pair_spacing(active_scales[0], active_scales[1]);
-    if n >= 3 {
+    if n == 3 {
         s_side = s_side
-            .max(pair_spacing(active_scales[1], active_scales[2]))
-            .max(pair_spacing(active_scales[0], active_scales[2]));
+            .max(pair_spacing(active_scales[0], active_scales[2]))
+            .max(pair_spacing(active_scales[1], active_scales[2]));
+    } else if n >= 4 {
+        // Only measure actual adjacent edges `(0,1), (0,2), (1,2), (1,3), (2,3)` — never the
+        // non-adjacent diagonal `(0,3)` which inflated spacing when `p0` and `p3` are larger than flanks!
+        for &(i, j) in &[(0, 1), (0, 2), (1, 2), (1, 3), (2, 3)] {
+            s_side = s_side.max(pair_spacing(active_scales[i], active_scales[j]));
+        }
     }
     let d_lead_rig = 41.8_f64;
     let d_lead_px = d_lead_rig * active_scales[0];
@@ -646,6 +654,16 @@ fn compute_stopped_formation(
                 p0.0 + tri_h * ux + 0.5 * s_side * vx,
                 p0.1 + tri_h * uy + 0.5 * s_side * vy,
             ));
+            if n >= 4 {
+                // Compact 4-char stopped kite: pulls the 4th character (`뚱떡이`) snugly inward
+                // between the two mid-flanks (~40..51px closer than a 2.0*tri_h diamond!) with clean
+                // zero-overlap clearance at both uniform 1.00 and mixed scales.
+                const FOURTH_DEPTH_MULT: f64 = 1.56;
+                pts.push((
+                    p0.0 + (FOURTH_DEPTH_MULT * tri_h) * ux,
+                    p0.1 + (FOURTH_DEPTH_MULT * tri_h) * uy,
+                ));
+            }
         }
 
         // Rigidly translate the whole formation ONLY as needed so every character's body center
@@ -807,7 +825,7 @@ struct FormationManager {
 impl FormationManager {
     fn new() -> Self {
         Self {
-            leash_dir: [(0.707, -0.707), (0.707, -0.707), (0.707, -0.707)],
+            leash_dir: [(0.707, -0.707); CHAR_SLOTS],
             smooth_target: [None; CHAR_SLOTS],
             in_triangle: false,
             stop_blend: 0.0,
@@ -844,22 +862,58 @@ impl FormationManager {
     }
 
     /// Fixed top-speed ratio relative to Leader's 1.0s peak speed:
-    /// Follower A (rank 1) = `98%`, Follower B (rank 2) = `96%`.
+    /// - Rank 1 = `98%`, Rank 2 = `96%`, Rank 3 = `94%`.
+    /// - `뚱떡이` (`GaetteokChubby`) is ALWAYS capped at `94%` even when fewer than 4 characters are active!
     #[inline]
-    fn follower_speed_ratio(rank: usize) -> f64 {
-        match rank {
+    fn follower_speed_ratio(rank: usize, ch: CharacterId) -> f64 {
+        let by_rank = match rank {
             1 => 0.98,
             2 => 0.96,
+            3 => 0.94,
             _ => (1.0 - 0.02 * rank as f64).max(0.85),
+        };
+        if ch == CharacterId::GaetteokChubby {
+            by_rank.min(0.94)
+        } else {
+            by_rank
         }
     }
 
-    /// Records Leader's just-stepped instantaneous speed into the sliding 1.0-second peak window
-    /// (with a tiny 25ms filter to suppress single-tick OS cursor polling spikes).
+    /// Progressive acceleration inertia (`accel_tau`) and Hooke's-law elastic spring (`follow_tau`)
+    /// time constants (`seconds`) for rear followers during mouse motion:
+    /// - Produces an unmistakable, juicy progressive rubber-band stretch (`후열 A < 후열 B < 뚱떡이`)
+    ///   whenever the mouse accelerates or sweeps briskly (`+65 / +95 / +133 px` at `1000 px/s`!),
+    /// - Gently tapers at extreme flick speeds (`> 2500 px/s`) so the train never tears across the screen,
+    /// - Immediately releases on `post_stop_chase` (`follow_tau = 0`) so followers zip back together cleanly!
+    #[inline]
+    fn follower_elastic_taus(rank: usize, ch: CharacterId, peak_px: f64) -> (f64, f64) {
+        let (acc_base, fol_base): (f64, f64) = match rank {
+            1 => (0.048, 0.085),
+            2 => (0.085, 0.125),
+            3 => (0.135, 0.175),
+            _ => (0.150, 0.195),
+        };
+        let (acc_b, fol_b) = if ch == CharacterId::GaetteokChubby {
+            (acc_base.max(0.135), fol_base.max(0.175))
+        } else {
+            (acc_base, fol_base)
+        };
+        let taper = 1.0 / (1.0 + peak_px / 3200.0);
+        (acc_b * taper, fol_b * taper)
+    }
+
+    /// Records Leader's just-stepped instantaneous desktop speed into the sliding 1.0-second peak
+    /// window: fast attack (`0.006s`) on acceleration so Rank 1 is never artificially starved on a
+    /// sudden mouse flick, while keeping `0.025s` smoothing on decay.
     fn record_leader_speed(&mut self, dt: f64, raw_speed: f64) {
         self.sim_time += dt;
+        let tau = if raw_speed > self.leader_speed_smooth {
+            0.006
+        } else {
+            0.025
+        };
         self.leader_speed_smooth +=
-            (raw_speed - self.leader_speed_smooth) * (1.0 - (-dt / 0.025).exp());
+            (raw_speed - self.leader_speed_smooth) * (1.0 - (-dt / tau).exp());
         self.leader_speed_hist
             .push_back((self.sim_time, self.leader_speed_smooth));
         let cutoff = self.sim_time - 1.0;
@@ -995,6 +1049,36 @@ impl FormationManager {
                     if d_swap + 4.0 < d_keep {
                         pts.swap(1, 2);
                     }
+                } else if pts.len() == 4 && active.len() == 4 {
+                    let c = [
+                        buddies[active[1]].pos_screen(),
+                        buddies[active[2]].pos_screen(),
+                        buddies[active[3]].pos_screen(),
+                    ];
+                    const PERMS: [[usize; 3]; 6] = [
+                        [1, 2, 3],
+                        [1, 3, 2],
+                        [2, 1, 3],
+                        [2, 3, 1],
+                        [3, 1, 2],
+                        [3, 2, 1],
+                    ];
+                    let mut best_p = [1, 2, 3];
+                    let mut best_d = f64::INFINITY;
+                    for (pi, &perm) in PERMS.iter().enumerate() {
+                        let d = (c[0].0 - pts[perm[0]].0).hypot(c[0].1 - pts[perm[0]].1)
+                            + (c[1].0 - pts[perm[1]].0).hypot(c[1].1 - pts[perm[1]].1)
+                            + (c[2].0 - pts[perm[2]].0).hypot(c[2].1 - pts[perm[2]].1)
+                            + if pi == 0 { 0.0 } else { 4.0 };
+                        if d < best_d {
+                            best_d = d;
+                            best_p = perm;
+                        }
+                    }
+                    let orig = [pts[1], pts[2], pts[3]];
+                    pts[1] = orig[best_p[0] - 1];
+                    pts[2] = orig[best_p[1] - 1];
+                    pts[3] = orig[best_p[2] - 1];
                 }
                 self.triangle_targets = pts;
                 self.triangle_anchor = Some(cursor);
@@ -1010,12 +1094,15 @@ impl FormationManager {
         const WALK_LEAD: f64 = 175.0;
         let sb = self.stop_blend * self.stop_blend * (3.0 - 2.0 * self.stop_blend);
         if self.in_triangle && self.triangle_targets.len() == active.len() && sb > 0.001 {
+            let lead_sc = cfg.slots[leader_slot].scale.max(0.4);
             buddies[leader_slot].set_formation_drive(Some(FormationDrive {
                 x_px: self.triangle_targets[0].0,
                 y_px: self.triangle_targets[0].1,
-                max_speed: WALK_LEAD,
-                accel: 520.0,
-                slow_radius: 28.0,
+                max_speed: WALK_LEAD / lead_sc,
+                accel: 520.0 / lead_sc,
+                accel_tau: 0.0,
+                follow_tau: 0.0,
+                slow_radius: 28.0 / lead_sc,
                 walk_only: true,
             }));
         } else {
@@ -1025,7 +1112,8 @@ impl FormationManager {
 
     /// Phase 2 (called AFTER `active[rank - 1]` has ALREADY stepped on this exact tick!):
     /// Computes follower `rank`'s tractor-trailer leash target from the ahead character's live
-    /// position and caps its speed at `ratio * leader_peak_1s` (Follower A = `98%`, Follower B = `96%`)!
+    /// position and caps its **scale-invariant ground pixel speed** at `ratio * leader_peak_1s`
+    /// (`98% / 96% / 94%`, with `뚱떡이` ALWAYS `94%`), regardless of per-character `Size` scales!
     fn prepare_follower(
         &mut self,
         rank: usize,
@@ -1039,8 +1127,10 @@ impl FormationManager {
             return;
         }
         if rank == 1 {
-            let lead_raw = buddies[active[0]].raw_speed();
-            self.record_leader_speed(dt, lead_raw);
+            let lead_slot = active[0];
+            // Normalize Leader speed to scale-invariant desktop ground px/s (`raw_rig_speed * scale`)
+            let lead_raw_px = buddies[lead_slot].raw_speed() * cfg.slots[lead_slot].scale;
+            self.record_leader_speed(dt, lead_raw_px);
         }
 
         let parent_slot = active[rank - 1];
@@ -1115,19 +1205,25 @@ impl FormationManager {
             c_pt
         };
 
-        // 3 distinct speed regimes for Rear Followers (`ratio`: A = 98%, B = 96%):
-        // 1) Moving (`stop_elapsed < 0.06s`): `walk_only = false`, `max_speed = max(leader_peak_1s * ratio, walk_cap)`
-        // 2) Post-stop chase (`stop_elapsed >= 0.06s`, before triangle walk settle):
-        //    `walk_only = false`, `max_speed = 320.0 * ratio` (`313.6` / `307.2`, lively Run/Fly catch-up!)
-        // 3) Stopped triangle walk settle (`in_triangle && stop_elapsed >= 0.50s && dist_final <= 125 * sc`):
-        //    `walk_only = true`, `max_speed = 175.0 * ratio` (`171.5` / `168.0`)
-        let ratio = Self::follower_speed_ratio(rank);
-        let cap = (self.leader_peak_1s() * ratio).max(80.0);
+        // 3 distinct scale-invariant speed regimes for Rear Followers (`ratio`: A = 98%, B = 96%, 뚱떡이 = 94%):
+        // Computed in desktop ground px/s, then converted into follower `slot`'s local rig-units/s (`/ sc`)
+        // so a 60%-scale character and a 140%-scale character move at their EXACT desktop speed ratios!
+        // 1) Moving (`stop_elapsed < 0.06s`): `walk_only = false`, `max_px = max(leader_peak_1s * ratio, walk_cap_px)`
+        // 2) Post-stop chase (`stop_elapsed >= 0.06s`, before diamond walk settle):
+        //    `walk_only = false`, `max_px = 320.0 * ratio` (`313.6` / `307.2` / `300.8` px/s, lively Run/Fly catch-up!)
+        // 3) Stopped formation walk settle (`in_triangle && stop_elapsed >= 0.50s && dist_final <= 125 * sc`):
+        //    `walk_only = true`, `max_px = 175.0 * ratio` (`171.5` / `168.0` / `164.5` px/s)
+        let ch = CharacterId::ALL[slot];
+        let ratio = Self::follower_speed_ratio(rank, ch);
+        let peak_px = self.leader_peak_1s();
+        let cap_px = (peak_px * ratio).max(80.0);
+        let (accel_tau, follow_tau) = Self::follower_elastic_taus(rank, ch, peak_px);
 
         const WALK_LEAD: f64 = 175.0;
         const POST_STOP_CHASE_BASE: f64 = 320.0;
-        let walk_cap = WALK_LEAD * ratio;
-        let chase_cap = POST_STOP_CHASE_BASE * ratio;
+        let walk_cap_px = WALK_LEAD * ratio;
+        let chase_cap_px = POST_STOP_CHASE_BASE * ratio;
+        let inv_sc = 1.0 / sc.max(0.4);
         let dist_final = if has_tri {
             let t_pt = self.triangle_targets[rank];
             (t_pt.0 - cur_pos.0).hypot(t_pt.1 - cur_pos.1)
@@ -1142,27 +1238,33 @@ impl FormationManager {
             FormationDrive {
                 x_px: tx,
                 y_px: ty,
-                max_speed: walk_cap,
-                accel: 520.0,
-                slow_radius: 28.0,
+                max_speed: walk_cap_px * inv_sc,
+                accel: 520.0 * inv_sc,
+                accel_tau: 0.0,
+                follow_tau: 0.0,
+                slow_radius: 28.0 * inv_sc,
                 walk_only: true,
             }
         } else if post_stop_chase {
             FormationDrive {
                 x_px: tx,
                 y_px: ty,
-                max_speed: chase_cap,
+                max_speed: chase_cap_px * inv_sc,
                 accel: 0.0,
-                slow_radius: 12.0,
+                accel_tau: 0.024,
+                follow_tau: 0.0,
+                slow_radius: 12.0 * inv_sc,
                 walk_only: false,
             }
         } else {
             FormationDrive {
                 x_px: tx,
                 y_px: ty,
-                max_speed: cap.max(walk_cap),
+                max_speed: cap_px.max(walk_cap_px) * inv_sc,
                 accel: 0.0,
-                slow_radius: 12.0,
+                accel_tau,
+                follow_tau,
+                slow_radius: 12.0 * inv_sc,
                 walk_only: false,
             }
         };
@@ -2483,18 +2585,12 @@ impl AppState {
             }
         }
 
-        // Desktop drag start threshold (held >= 220ms AND moved > 16.0px) -> synchronized across ALL active characters!
+        // Desktop drag start threshold (held >= 220ms AND moved > 16.0px) -> Leader ONLY in multi-char mode!
         if let Some(d) = self.drag.as_mut() {
             if !d.active_grip && d.toy_slot.is_none() {
                 let dist = (lx - d.down_x).hypot(ly - d.down_y);
                 if d.down_at.elapsed().as_millis() >= 220 && dist > 16.0 {
-                    let mut any_ok = false;
-                    for &slot in &active {
-                        if self.buddies[slot].grab(2.0, 0.0, f64::INFINITY) {
-                            any_ok = true;
-                        }
-                    }
-                    if any_ok {
+                    if self.buddies[leader].grab(2.0, 0.0, f64::INFINITY) {
                         d.active_grip = true;
                     }
                 }
@@ -2749,7 +2845,7 @@ impl AppState {
         // Step Leader FIRST so followers immediately read Leader's JUST-STEPPED position & raw_speed()
         // on this exact tick, AND any Shake Gently / Shake Hardly broadcasts cleanly on the same tick!
         // During Shake Gently, rear followers ALWAYS play `ButtWiggle`!
-        let mut frames: [Option<BuddyFrame>; CHAR_SLOTS] = [None, None, None];
+        let mut frames: [Option<BuddyFrame>; CHAR_SLOTS] = [None; CHAR_SLOTS];
         let leader_frame = self.buddies[leader].step(dt, now_ms);
         frames[leader] = Some(leader_frame);
         if let Some((shake_clip, shake_len_px, shake_anchor)) =
@@ -5600,31 +5696,39 @@ fn run_smoke_test(preview_out: Option<&str>, info_preview_out: Option<&str>) -> 
         }
 
         // 4r. Verify first-run Default Settings (`AppConfig::default()`) & v1 -> v2 migration:
-        //     All 3 characters enabled:
-        //     - 독냥이: None + Silver Bell + White Wings, White, 140%
-        //     - 개떡이 (파란줄): SantaHat + Silver Bell, WindowTheme, 120%
-        //     - 개떡이 (회색줄): LeafSprout + Silver Bell, WindowTheme, 100%
-        //     Volume 0% (Off), Toys empty, Typing Fade OFF, Hover Fade ON, Pause Hotkey Ctrl+Alt+P!
+        //     All 4 characters enabled:
+        //     - 독냥이: None + Silver Bell + White Wings, White, 160%
+        //     - 개떡이 (파란줄): SantaHat + Silver Bell, Black, 120%
+        //     - 개떡이 (회색줄): LeafSprout + Silver Bell, Black, 100%
+        //     - 뚱떡이: None + No Bell + Built-in crooked glasses, Black, 120%
+        //     Volume 25% (On), Toys: Yarn + StarCandy, Typing Fade OFF, Hover Fade ON, Pause Hotkey Ctrl+Alt+P!
         let dcfg = AppConfig::default();
-        if dcfg.active_slots() != vec![0, 1, 2]
+        if dcfg.active_slots() != vec![0, 1, 2, 3]
             || dcfg.slots[0].accessory != Accessory::None
             || dcfg.slots[0].bell_style != BellStyle::Silver
             || dcfg.slots[0].wings != WingStyle::White
             || dcfg.slots[0].outline_style != OutlineStyle::White
-            || (dcfg.slots[0].scale - 1.40).abs() > 1e-6
+            || (dcfg.slots[0].scale - 1.60).abs() > 1e-6
             || dcfg.slots[1].accessory != Accessory::SantaHat
             || dcfg.slots[1].bell_style != BellStyle::Silver
             || dcfg.slots[1].wings != WingStyle::None
-            || dcfg.slots[1].outline_style != OutlineStyle::WindowTheme
+            || dcfg.slots[1].outline_style != OutlineStyle::Black
             || (dcfg.slots[1].scale - 1.20).abs() > 1e-6
             || dcfg.slots[2].accessory != Accessory::LeafSprout
             || dcfg.slots[2].bell_style != BellStyle::Silver
             || dcfg.slots[2].wings != WingStyle::None
-            || dcfg.slots[2].outline_style != OutlineStyle::WindowTheme
+            || dcfg.slots[2].outline_style != OutlineStyle::Black
             || (dcfg.slots[2].scale - 1.00).abs() > 1e-6
-            || dcfg.sound_enabled
-            || dcfg.sound_volume.abs() > 1e-6
-            || dcfg.active_toys.mask != 0
+            || dcfg.slots[3].accessory != Accessory::None
+            || dcfg.slots[3].bell_style != BellStyle::None
+            || dcfg.slots[3].wings != WingStyle::None
+            || dcfg.slots[3].outline_style != OutlineStyle::Black
+            || (dcfg.slots[3].scale - 1.20).abs() > 1e-6
+            || !dcfg.sound_enabled
+            || (dcfg.sound_volume - 0.25).abs() > 1e-6
+            || !dcfg.active_toys.contains(ToyKind::Yarn)
+            || !dcfg.active_toys.contains(ToyKind::StarCandy)
+            || dcfg.active_toys.mask.count_ones() != 2
             || dcfg.transparent_while_typing
             || !dcfg.fade_on_cursor_hover
             || dcfg.pause_hotkey != PauseHotkey::default()
@@ -5661,8 +5765,9 @@ fn run_smoke_test(preview_out: Option<&str>, info_preview_out: Option<&str>) -> 
         mcfg.slots[0].wings = WingStyle::Black; // ONLY Doknyang has wings -> ONLY Doknyang may Fly!
         mcfg.slots[1].wings = WingStyle::None;
         mcfg.slots[2].wings = WingStyle::None;
+        mcfg.slots[3].wings = WingStyle::None;
         let active_all = mcfg.active_slots();
-        if active_all != vec![0, 1, 2] {
+        if active_all != vec![0, 1, 2, 3] {
             return Err(format!("Canonical multi-char order mismatch: {:?}", active_all));
         }
         let expected_s = pair_spacing(1.0, 1.0); // 104.0 px
@@ -5674,11 +5779,12 @@ fn run_smoke_test(preview_out: Option<&str>, info_preview_out: Option<&str>) -> 
             (1919.0, 1079.0),
         ];
         for &(tcx, tcy) in &test_cursors {
-            let pts = compute_stopped_formation((tcx, tcy), &[mon], &[1.0, 1.0, 1.0], -FRAC_PI_4);
-            if pts.len() != 3 {
-                return Err("Stopped formation did not return 3 points".into());
+            // Verify 3-char equilateral triangle
+            let pts3 = compute_stopped_formation((tcx, tcy), &[mon], &[1.0, 1.0, 1.0], -FRAC_PI_4);
+            if pts3.len() != 3 {
+                return Err("Stopped 3-char formation did not return 3 points".into());
             }
-            for (i, &(px, py)) in pts.iter().enumerate() {
+            for (i, &(px, py)) in pts3.iter().enumerate() {
                 let by = py - BODY_CENTER_Y_OFFSET;
                 if px < mon.left - 0.5
                     || px > mon.right + 0.5
@@ -5686,15 +5792,50 @@ fn run_smoke_test(preview_out: Option<&str>, info_preview_out: Option<&str>) -> 
                     || by > mon.bottom + 0.5
                 {
                     return Err(format!(
-                        "Corner ({tcx},{tcy}) char {i} body center out of screen: ({px:.1},{by:.1})"
+                        "Corner ({tcx},{tcy}) 3-char {i} body center out of screen: ({px:.1},{by:.1})"
                     ));
                 }
             }
             for (a, b) in [(0, 1), (1, 2), (0, 2)] {
-                let d = (pts[a].0 - pts[b].0).hypot(pts[a].1 - pts[b].1);
+                let d = (pts3[a].0 - pts3[b].0).hypot(pts3[a].1 - pts3[b].1);
                 if (d - expected_s).abs() > 0.5 {
                     return Err(format!(
                         "Corner ({tcx},{tcy}) triangle side ({a},{b}) distorted: {d:.2} vs {expected_s:.2}"
+                    ));
+                }
+            }
+            // Verify 4-char compact stopped kite: front triangle (0,1,2) keeps exact `expected_s`,
+            // while rear 4th vertex (`뚱떡이`) sits snugly inward at `1.46 * tri_h` (`~66.5px` from flanks!)
+            let pts4 = compute_stopped_formation((tcx, tcy), &[mon], &[1.0, 1.0, 1.0, 1.0], -FRAC_PI_4);
+            if pts4.len() != 4 {
+                return Err("Stopped 4-char formation did not return 4 points".into());
+            }
+            for (i, &(px, py)) in pts4.iter().enumerate() {
+                let by = py - BODY_CENTER_Y_OFFSET;
+                if px < mon.left - 0.5
+                    || px > mon.right + 0.5
+                    || by < mon.top - 0.5
+                    || by > mon.bottom + 0.5
+                {
+                    return Err(format!(
+                        "Corner ({tcx},{tcy}) 4-char {i} body center out of screen: ({px:.1},{by:.1})"
+                    ));
+                }
+            }
+            for (a, b) in [(0, 1), (0, 2), (1, 2)] {
+                let d = (pts4[a].0 - pts4[b].0).hypot(pts4[a].1 - pts4[b].1);
+                if (d - expected_s).abs() > 0.5 {
+                    return Err(format!(
+                        "Corner ({tcx},{tcy}) 4-char front triangle edge ({a},{b}) distorted: {d:.2} vs {expected_s:.2}"
+                    ));
+                }
+            }
+            let expected_rear = expected_s * (0.75 * (1.56_f64 - 1.0).powi(2) + 0.25).sqrt();
+            for (a, b) in [(1, 3), (2, 3)] {
+                let d = (pts4[a].0 - pts4[b].0).hypot(pts4[a].1 - pts4[b].1);
+                if (d - expected_rear).abs() > 0.5 {
+                    return Err(format!(
+                        "Corner ({tcx},{tcy}) 4-char compact rear edge ({a},{b}) distorted: {d:.2} vs {expected_rear:.2}"
                     ));
                 }
             }
@@ -5779,8 +5920,10 @@ fn run_smoke_test(preview_out: Option<&str>, info_preview_out: Option<&str>) -> 
         }
         let sweep_peak_1s = fm.leader_peak_1s();
         if sweep_peak_1s < 700.0
-            || (FormationManager::follower_speed_ratio(1) - 0.98).abs() > 1e-6
-            || (FormationManager::follower_speed_ratio(2) - 0.96).abs() > 1e-6
+            || (FormationManager::follower_speed_ratio(1, CharacterId::GaetteokBlueBell) - 0.98).abs() > 1e-6
+            || (FormationManager::follower_speed_ratio(2, CharacterId::Gaetteok) - 0.96).abs() > 1e-6
+            || (FormationManager::follower_speed_ratio(3, CharacterId::GaetteokChubby) - 0.94).abs() > 1e-6
+            || (FormationManager::follower_speed_ratio(1, CharacterId::GaetteokChubby) - 0.94).abs() > 1e-6
         {
             return Err(format!(
                 "1s Leader peak / follower ratio check failed (peak_1s={sweep_peak_1s:.1})"
@@ -5803,19 +5946,24 @@ fn run_smoke_test(preview_out: Option<&str>, info_preview_out: Option<&str>) -> 
         let mut peak_held_at_0_5s = false;
         let mut peak_expired_at_1_4s = false;
         let mut char3_entered_idle_variety = false;
-        for step in 0..380 {
+        let mut char4_entered_idle_variety = false;
+        for step in 0..420 {
             t_ms += 16.0;
             for b in &mut mbuddies {
                 b.on_pointer(stop_x, stop_y, t_ms);
             }
             let frames = fm.step_all(0.016, t_ms, &active_all, &mcfg, &mut mbuddies, &[mon], (stop_x, stop_y));
             if step == 12 {
-                // ~0.19s after stop -> Post-stop chase regime caps followers at `320 * ratio` (`313.6` / `307.2`)!
-                if mbuddies[1].raw_speed() > 316.0 || mbuddies[2].raw_speed() > 310.0 {
+                // ~0.19s after stop -> Post-stop chase regime caps followers at `320 * ratio` (`313.6` / `307.2` / `300.8`)!
+                if mbuddies[1].raw_speed() > 316.0
+                    || mbuddies[2].raw_speed() > 310.0
+                    || mbuddies[3].raw_speed() > 304.0
+                {
                     return Err(format!(
-                        "Post-stop chase speed exceeded 320*ratio (313.6/307.2): r1={:.1}, r2={:.1}",
+                        "Post-stop chase speed exceeded 320*ratio (313.6/307.2/300.8): r1={:.1}, r2={:.1}, r3={:.1}",
                         mbuddies[1].raw_speed(),
-                        mbuddies[2].raw_speed()
+                        mbuddies[2].raw_speed(),
+                        mbuddies[3].raw_speed()
                     ));
                 }
             }
@@ -5836,7 +5984,7 @@ fn run_smoke_test(preview_out: Option<&str>, info_preview_out: Option<&str>) -> 
                 if fm.in_triangle && fr.state == "walk" {
                     saw_walk_settling = true;
                 }
-                if i == 2
+                if (i == 2 || i == 3)
                     && matches!(
                         fr.state,
                         "idleSitTilt"
@@ -5847,7 +5995,11 @@ fn run_smoke_test(preview_out: Option<&str>, info_preview_out: Option<&str>) -> 
                             | "idleProneKick"
                     )
                 {
-                    char3_entered_idle_variety = true;
+                    if i == 2 {
+                        char3_entered_idle_variety = true;
+                    } else {
+                        char4_entered_idle_variety = true;
+                    }
                 }
                 prev_pos[i] = (fr.x, fr.y);
             }
@@ -5859,15 +6011,17 @@ fn run_smoke_test(preview_out: Option<&str>, info_preview_out: Option<&str>) -> 
                 fm.leader_peak_1s()
             ));
         }
-        if !char3_entered_idle_variety {
-            return Err("3rd character failed to enter Idle variety after settling in triangle".into());
+        if !char3_entered_idle_variety || !char4_entered_idle_variety {
+            return Err(format!(
+                "Rear characters failed to enter Idle variety after settling (char3={char3_entered_idle_variety}, char4={char4_entered_idle_variety})"
+            ));
         }
         // High-speed 2800 px/s flick check: proves NO 600 px/s cap and NO sluggish low-pass lag!
         {
             let mut fbuddies: [BuddyController; CHAR_SLOTS] = std::array::from_fn(|i| {
                 let mut b = BuddyController::new(1920.0, 1080.0, 1.0);
                 b.set_wings(mcfg.slots[i].wings.is_enabled());
-                b.snap_to_pos(360.0 - i as f64 * expected_s, 540.0, 400.0, 540.0);
+                b.snap_to_pos(460.0 - i as f64 * expected_s, 540.0, 500.0, 540.0);
                 b
             });
             let mut ffm = FormationManager::new();
@@ -5875,7 +6029,7 @@ fn run_smoke_test(preview_out: Option<&str>, info_preview_out: Option<&str>) -> 
             let mut peak_v = [0.0_f64; CHAR_SLOTS];
             for step in 1..=26 {
                 ft += 16.0;
-                let cx = 400.0 + step as f64 * 45.0; // 2812.5 px/s!
+                let cx = 500.0 + step as f64 * 45.0; // 2812.5 px/s!
                 for b in &mut fbuddies {
                     b.on_pointer(cx, 540.0, ft);
                 }
@@ -5884,17 +6038,70 @@ fn run_smoke_test(preview_out: Option<&str>, info_preview_out: Option<&str>) -> 
                     peak_v[i] = peak_v[i].max(fbuddies[i].raw_speed());
                 }
             }
-            if peak_v[1] < 2400.0 || peak_v[2] < 2300.0 {
+            if peak_v[1] < 2100.0 || peak_v[2] < 1900.0 || peak_v[3] < 1650.0 {
                 return Err(format!(
-                    "Followers still too slow on 2812 px/s flick: peak speeds = {:?}",
+                    "Followers too slow on 2812 px/s flick: peak speeds = {:?}",
                     peak_v
                 ));
             }
             let gap01 = (fbuddies[0].pos_screen().0 - fbuddies[1].pos_screen().0).hypot(fbuddies[0].pos_screen().1 - fbuddies[1].pos_screen().1);
             let gap12 = (fbuddies[1].pos_screen().0 - fbuddies[2].pos_screen().0).hypot(fbuddies[1].pos_screen().1 - fbuddies[2].pos_screen().1);
-            if gap01 > expected_s + 120.0 || gap12 > expected_s + 120.0 {
+            let gap23 = (fbuddies[2].pos_screen().0 - fbuddies[3].pos_screen().0).hypot(fbuddies[2].pos_screen().1 - fbuddies[3].pos_screen().1);
+            if gap01 > expected_s + 260.0 || gap12 > expected_s + 320.0 || gap23 > expected_s + 420.0 {
                 return Err(format!(
-                    "Followers stretched excessively on 2812 px/s flick: gap01={gap01:.1}, gap12={gap12:.1}"
+                    "Followers stretched excessively on 2812 px/s flick: gap01={gap01:.1}, gap12={gap12:.1}, gap23={gap23:.1}"
+                ));
+            }
+            if !(gap23 > gap12 && gap12 > gap01 && gap01 > expected_s + 25.0) {
+                return Err(format!(
+                    "Expected clear progressive elastic stretch (gap23 > gap12 > gap01 > S+25): gap01={gap01:.1}, gap12={gap12:.1}, gap23={gap23:.1}"
+                ));
+            }
+        }
+        // Mixed-scale flick test (`1.00, 0.80, 0.60, 1.00`): proves 60%-scale followers do NOT suffer
+        // a scale-multiplier slowdown and 뚱떡이 (94%) cleanly trails behind Rank 2 (96%)!
+        {
+            let mixed_scales = [1.00_f64, 0.80, 0.60, 1.00];
+            let mut mix_cfg = mcfg;
+            for i in 0..CHAR_SLOTS {
+                mix_cfg.slots[i].scale = mixed_scales[i];
+            }
+            let mut mb: [BuddyController; CHAR_SLOTS] = std::array::from_fn(|i| {
+                let mut b = BuddyController::new(1920.0, 1080.0, mixed_scales[i]);
+                b.set_wings(mix_cfg.slots[i].wings.is_enabled());
+                b
+            });
+            let mut x_cur = 500.0;
+            mb[0].snap_to_pos(x_cur - 40.0, 540.0, x_cur, 540.0);
+            let mut prev_x = x_cur - 40.0;
+            for i in 1..CHAR_SLOTS {
+                prev_x -= pair_spacing(mixed_scales[i - 1], mixed_scales[i]);
+                mb[i].snap_to_pos(prev_x, 540.0, x_cur, 540.0);
+            }
+            let mut mfm = FormationManager::new();
+            let mut mt = 100.0;
+            let mut peak_px = [0.0_f64; CHAR_SLOTS];
+            for step in 1..=26 {
+                mt += 16.0;
+                x_cur = 500.0 + step as f64 * 45.0; // 2812.5 px/s
+                for b in &mut mb {
+                    b.on_pointer(x_cur, 540.0, mt);
+                }
+                let _ = mfm.step_all(0.016, mt, &active_all, &mix_cfg, &mut mb, &[mon], (x_cur, 540.0));
+                for i in 0..CHAR_SLOTS {
+                    peak_px[i] = peak_px[i].max(mb[i].raw_speed() * mixed_scales[i]);
+                }
+            }
+            if peak_px[1] < 2100.0 || peak_px[2] < 1900.0 || peak_px[3] < 1650.0 {
+                return Err(format!(
+                    "Mixed-scale desktop speeds regressed (scales={:?}): peak_px={:?}",
+                    mixed_scales, peak_px
+                ));
+            }
+            if !(peak_px[1] > peak_px[2] && peak_px[2] > peak_px[3]) {
+                return Err(format!(
+                    "Mixed-scale follower speed order violated (expected 98% > 96% > 94%): peak_px={:?}",
+                    peak_px
                 ));
             }
         }
@@ -5944,7 +6151,7 @@ fn run_smoke_test(preview_out: Option<&str>, info_preview_out: Option<&str>) -> 
                 return Err("Horizontal wheel failed to enter roll state".into());
             }
         }
-        let settled_pos: [(f64, f64); 3] = std::array::from_fn(|i| mbuddies[i].pos_screen());
+        let settled_pos: [(f64, f64); CHAR_SLOTS] = std::array::from_fn(|i| mbuddies[i].pos_screen());
         // Verify Leader settled in the upper-right quadrant relative to the stopped cursor!
         if settled_pos[0].0 <= stop_x + 5.0 || settled_pos[0].1 >= stop_y - 5.0 {
             return Err(format!(
@@ -5952,11 +6159,22 @@ fn run_smoke_test(preview_out: Option<&str>, info_preview_out: Option<&str>) -> 
                 settled_pos[0].0, settled_pos[0].1
             ));
         }
-        // Verify triangle spacing between rear followers (and Leader if not currently walked out for LieSide/ProneKick)
-        let d12 = (settled_pos[1].0 - settled_pos[2].0).hypot(settled_pos[1].1 - settled_pos[2].1);
-        if d12 < expected_s - 6.0 {
+        // Verify compact 4-char kite spacing among rear followers (two flank-rear edges ~expected_rear,
+        // one flank-flank edge ~expected_s, order invariant across minimum-travel permutation!)
+        let expected_rear = expected_s * (0.75 * (1.56_f64 - 1.0).powi(2) + 0.25).sqrt();
+        let rear_dists = [
+            (settled_pos[1].0 - settled_pos[2].0).hypot(settled_pos[1].1 - settled_pos[2].1),
+            (settled_pos[1].0 - settled_pos[3].0).hypot(settled_pos[1].1 - settled_pos[3].1),
+            (settled_pos[2].0 - settled_pos[3].0).hypot(settled_pos[2].1 - settled_pos[3].1),
+        ];
+        let min_rear_d = rear_dists.iter().copied().fold(f64::INFINITY, f64::min);
+        let max_rear_d = rear_dists.iter().copied().fold(0.0_f64, f64::max);
+        if min_rear_d < expected_rear - 6.0 || max_rear_d < expected_s - 6.0 {
             return Err(format!(
-                "Settled triangle spacing (1,2) violated min_spacing: {d12:.1}px vs {expected_s:.1}px"
+                "Settled 4-char kite spacing violated bounds: rear_dists={:?} (expected min>={:.1}, max>={:.1})",
+                rear_dists,
+                expected_rear - 6.0,
+                expected_s - 6.0
             ));
         }
         // Verify multi-char Leader walks out to its cleared lying spot for LieSide & IdleProneKick (same as 1-char!)
@@ -5972,6 +6190,8 @@ fn run_smoke_test(preview_out: Option<&str>, info_preview_out: Option<&str>) -> 
                 y_px: base.1,
                 max_speed: 175.0,
                 accel: 520.0,
+                accel_tau: 0.0,
+                follow_tau: 0.0,
                 slow_radius: 28.0,
                 walk_only: true,
             }));
@@ -6035,7 +6255,7 @@ fn run_smoke_test(preview_out: Option<&str>, info_preview_out: Option<&str>) -> 
                 t_ms += 16.0;
                 let _ = fm.step_all(0.016, t_ms, &active_all, &mcfg, &mut mbuddies, &[mon], (stop_x, stop_y));
             }
-            let before_click: [(f64, f64); 3] = std::array::from_fn(|i| mbuddies[i].pos_screen());
+            let before_click: [(f64, f64); CHAR_SLOTS] = std::array::from_fn(|i| mbuddies[i].pos_screen());
             mbuddies[0].on_click(ActionSide::Left);
             let mut saw_punch = false;
             for _ in 0..36 {
@@ -6243,12 +6463,13 @@ fn run_smoke_test(preview_out: Option<&str>, info_preview_out: Option<&str>) -> 
             let mut tk_buddies: [BuddyController; CHAR_SLOTS] =
                 std::array::from_fn(|_| BuddyController::new(1920.0, 1080.0, 1.0));
             let mut tk_fm = FormationManager::new();
-            let tk_active = [0usize, 1, 2];
+            let tk_active = [0usize, 1, 2, 3];
             let cur = (900.0, 540.0);
-            // Place Leader to the bottom-left of cursor (NOT at upper-right triangle vertex!), right beside a ball
+            // Place Leader to the bottom-left of cursor (NOT at upper-right diamond vertex!), right beside a ball
             tk_buddies[0].snap_to_pos(868.0, 552.0, cur.0, cur.1);
             tk_buddies[1].snap_to_pos(764.0, 552.0, cur.0, cur.1);
             tk_buddies[2].snap_to_pos(660.0, 552.0, cur.0, cur.1);
+            tk_buddies[3].snap_to_pos(556.0, 552.0, cur.0, cur.1);
             let mut ball_pos = Some((842.0, 556.0));
             let mut saw_kick_before_tri = false;
             let mut moved_to_tri_after_kick = false;
@@ -6310,11 +6531,12 @@ fn run_smoke_test(preview_out: Option<&str>, info_preview_out: Option<&str>) -> 
             let mut u_buddies: [BuddyController; CHAR_SLOTS] =
                 std::array::from_fn(|_| BuddyController::new(1920.0, 1080.0, 1.0));
             let mut u_fm = FormationManager::new();
-            let u_active = [0usize, 1, 2];
-            u_buddies[0].snap_to_pos(400.0, 540.0, 440.0, 540.0);
-            u_buddies[1].snap_to_pos(296.0, 540.0, 440.0, 540.0);
-            u_buddies[2].snap_to_pos(192.0, 540.0, 440.0, 540.0);
-            let mut cx = 440.0;
+            let u_active = [0usize, 1, 2, 3];
+            u_buddies[0].snap_to_pos(460.0, 540.0, 500.0, 540.0);
+            u_buddies[1].snap_to_pos(356.0, 540.0, 500.0, 540.0);
+            u_buddies[2].snap_to_pos(252.0, 540.0, 500.0, 540.0);
+            u_buddies[3].snap_to_pos(148.0, 540.0, 500.0, 540.0);
+            let mut cx = 500.0;
             let mut t_u = 100.0;
             // Fast sweep RIGHT (+12 px/frame = 750 px/s)
             for _ in 0..45 {
@@ -6362,13 +6584,14 @@ fn run_smoke_test(preview_out: Option<&str>, info_preview_out: Option<&str>) -> 
             }
         }
 
-        // Verify BellStyle, WingStyle, and Doknyang Teeth/Sprout sanitization persistence
+        // Verify BellStyle, WingStyle, Chubby slot, and Doknyang Teeth/Sprout sanitization persistence
         {
             let test_ini = "\
 config_version=2\n\
 char0_enabled=1\nchar0_accessory=teeth\nchar0_bell=necktie\nchar0_wings=black\n\
 char1_enabled=1\nchar1_accessory=teeth\nchar1_bell=necktie\nchar1_wings=white\n\
-char2_enabled=1\nchar2_accessory=sprout\nchar2_bell=gold\nchar2_wings=none\n";
+char2_enabled=1\nchar2_accessory=sprout\nchar2_bell=gold\nchar2_wings=none\n\
+char3_enabled=1\nchar3_accessory=teeth\nchar3_bell=necktie\nchar3_wings=white\nchar3_scale=1.20\n";
             let parsed = AppConfig::parse_from_str(test_ini);
             if parsed.slots[0].accessory != Accessory::Teeth
                 || parsed.slots[0].bell_style != BellStyle::Necktie
@@ -6387,6 +6610,13 @@ char2_enabled=1\nchar2_accessory=sprout\nchar2_bell=gold\nchar2_wings=none\n";
                 || parsed.slots[2].wings != WingStyle::None
             {
                 return Err(format!("Expected Gaetteok Sprout/Gold/None, got {:?}", parsed.slots[2]));
+            }
+            if parsed.slots[3].accessory != Accessory::None
+                || parsed.slots[3].bell_style != BellStyle::None
+                || parsed.slots[3].wings != WingStyle::White
+                || (parsed.slots[3].scale - 1.20).abs() > 1e-6
+            {
+                return Err(format!("Expected GaetteokChubby Teeth/Necktie sanitized + scale 1.20, got {:?}", parsed.slots[3]));
             }
             let sprouted_dok = AppConfig::parse_from_str("config_version=2\nchar0_enabled=1\nchar0_accessory=sprout\n");
             if sprouted_dok.slots[0].accessory != Accessory::None {
@@ -6604,7 +6834,15 @@ fn run_multi_audit_sheet(out_path: &str) -> Result<(), String> {
         outline_style: OutlineStyle::White,
         scale: 1.00,
     };
-    let active = [0usize, 1, 2];
+    mcfg.slots[3] = CharacterSlotConfig {
+        enabled: true,
+        accessory: Accessory::None,
+        bell_style: BellStyle::None,
+        wings: WingStyle::None,
+        outline_style: OutlineStyle::White,
+        scale: 1.00,
+    };
+    let active = [0usize, 1, 2, 3];
 
     let scenarios: [(&str, bool, (f64, f64)); 6] = [
         ("moving", true, (380.0, 170.0)),
@@ -6663,7 +6901,7 @@ fn run_multi_audit_sheet(out_path: &str) -> Result<(), String> {
                 frames = fm.step_all(0.016, t_ms, &active, &mcfg, &mut buddies, &[mon], cur_pt);
             }
         } else {
-            let spots = compute_stopped_formation(cursor, &[mon], &[1.0, 1.0, 1.0], -FRAC_PI_4);
+            let spots = compute_stopped_formation(cursor, &[mon], &[1.0; CHAR_SLOTS], -FRAC_PI_4);
             for i in 0..CHAR_SLOTS {
                 buddies[i].snap_to_pos(spots[i].0, spots[i].1, cursor.0, cursor.1);
                 buddies[i].set_multi_mode(true);
@@ -6673,6 +6911,8 @@ fn run_multi_audit_sheet(out_path: &str) -> Result<(), String> {
                     y_px: spots[i].1,
                     max_speed: 100.0,
                     accel: 300.0,
+                    accel_tau: 0.0,
+                    follow_tau: 0.0,
                     slow_radius: 44.0,
                     walk_only: true,
                 }));
@@ -6688,11 +6928,19 @@ fn run_multi_audit_sheet(out_path: &str) -> Result<(), String> {
         sheet.set_stroke_style(Rgba::rgba(255, 224, 130, 0.55));
         sheet.set_line_width(1.6);
         sheet.begin_path();
-        sheet.move_to(pts[0].0, pts[0].1);
-        sheet.line_to(pts[1].0, pts[1].1);
-        sheet.line_to(pts[2].0, pts[2].1);
-        if !is_moving {
+        if is_moving {
+            sheet.move_to(pts[0].0, pts[0].1);
+            for p in &pts[1..] {
+                sheet.line_to(p.0, p.1);
+            }
+        } else {
+            sheet.move_to(pts[0].0, pts[0].1);
+            sheet.line_to(pts[1].0, pts[1].1);
+            sheet.line_to(pts[3].0, pts[3].1);
+            sheet.line_to(pts[2].0, pts[2].1);
             sheet.close_path();
+            sheet.move_to(pts[1].0, pts[1].1);
+            sheet.line_to(pts[2].0, pts[2].1);
         }
         sheet.stroke();
 
@@ -6703,7 +6951,7 @@ fn run_multi_audit_sheet(out_path: &str) -> Result<(), String> {
         sheet.fill();
 
         // Sort characters back-to-front by ground Y so closer characters cleanly overlap farther ones!
-        let mut draw_order = [0usize, 1, 2];
+        let mut draw_order = [0usize, 1, 2, 3];
         draw_order.sort_by(|&a, &b| {
             frames[a]
                 .unwrap()
@@ -6845,7 +7093,7 @@ fn render_bell_necktie_audit_sheet(out_path: &str) -> Result<(), String> {
     sheet.set_fill_style(Rgba::from_hex(0x283040));
     sheet.fill();
 
-    // Row 0: Doknyang wearing Teeth + Black Devil Wings + 10%-larger Gold Bell (Front, 3/4, Side, Back)
+    // Row 0: GaetteokChubby (`개떡이 (뚱뚱)`) 360° turnaround (Front, 3/4, Side, Back)
     let r0_yaws = [0.0, -0.52, -1.55, std::f64::consts::PI];
     for (c_idx, &yaw) in r0_yaws.iter().enumerate() {
         let mut p = pose::rest();
@@ -6857,30 +7105,30 @@ fn render_bell_necktie_audit_sheet(out_path: &str) -> Result<(), String> {
             DrawOpts {
                 x: ox + cw as f64 * 0.50,
                 y: ch as f64 * 0.78,
-                scale: 2.05,
-                character: CharacterId::Doknyang,
-                wings: WingStyle::Black,
+                scale: 2.00,
+                character: CharacterId::GaetteokChubby,
+                wings: WingStyle::None,
                 shadow: true,
                 outline: true,
                 rim: true,
                 fx: false,
                 view: None,
-                accessory: Accessory::Teeth,
+                accessory: Accessory::None,
                 hat_sway: [0.0; 3],
                 outline_style: OutlineStyle::White,
-                bell_style: BellStyle::Gold,
+                bell_style: BellStyle::None,
             },
         );
     }
 
-    // Row 1: Black Devil Wings in Fly & Gaetteok (Doknyang Fly 3/4 + Necktie, Doknyang Fly Back, GaetteokBlue Fly Black, GaetteokGray Rest Black)
-    let r1_specs: [(CharacterId, ClipId, f64, f64, Accessory, BellStyle); 4] = [
-        (CharacterId::Doknyang, ClipId::Fly, 0.25, -0.46, Accessory::Teeth, BellStyle::Necktie),
-        (CharacterId::Doknyang, ClipId::Fly, 0.25, 2.55, Accessory::Teeth, BellStyle::Gold),
-        (CharacterId::GaetteokBlueBell, ClipId::Fly, 0.25, -0.46, Accessory::None, BellStyle::Gold),
-        (CharacterId::Gaetteok, ClipId::Idle, 0.20, -0.35, Accessory::LeafSprout, BellStyle::Silver),
+    // Row 1: GaetteokChubby dynamic animations & expressions (Walk 3/4, Happy ProneKick, Dizzy SpinFall, Fly + Black Wings)
+    let r1_specs: [(ClipId, f64, f64, WingStyle, Accessory, BellStyle); 4] = [
+        (ClipId::Walk, 0.25, -0.46, WingStyle::None, Accessory::None, BellStyle::None),
+        (ClipId::IdleProneKick, 0.25, 0.35, WingStyle::None, Accessory::None, BellStyle::None),
+        (ClipId::SpinFall, 0.52, -0.25, WingStyle::None, Accessory::None, BellStyle::None),
+        (ClipId::Fly, 0.25, -0.46, WingStyle::Black, Accessory::None, BellStyle::None),
     ];
-    for (c_idx, &(ch_id, cid, u, yaw, acc, bell)) in r1_specs.iter().enumerate() {
+    for (c_idx, &(cid, u, yaw, ws, acc, bell)) in r1_specs.iter().enumerate() {
         let p = clips.pose(cid, u, yaw);
         let ox = (c_idx as u32 * cw) as f64;
         let oy = ch as f64;
@@ -6890,42 +7138,8 @@ fn render_bell_necktie_audit_sheet(out_path: &str) -> Result<(), String> {
             DrawOpts {
                 x: ox + cw as f64 * 0.50,
                 y: oy + ch as f64 * 0.76,
-                scale: 1.85,
-                character: ch_id,
-                wings: WingStyle::Black,
-                shadow: true,
-                outline: true,
-                rim: true,
-                fx: false,
-                view: None,
-                accessory: acc,
-                hat_sway: [0.0; 3],
-                outline_style: OutlineStyle::White,
-                bell_style: bell,
-            },
-        );
-    }
-
-    // Row 2: Close-up Teeth & +10% Bell check (Front 2.45x, 3/4 2.45x, Eyeball+Bell Front 2.45x, Live 1.20x desktop scale)
-    let r2_specs: [(f64, Accessory, WingStyle, BellStyle, f64); 4] = [
-        (0.0, Accessory::Teeth, WingStyle::None, BellStyle::Gold, 2.45),
-        (-0.46, Accessory::Teeth, WingStyle::White, BellStyle::Gold, 2.25),
-        (0.0, Accessory::Eyeball, WingStyle::White, BellStyle::Gold, 2.15),
-        (-0.35, Accessory::Teeth, WingStyle::Black, BellStyle::Gold, 1.20),
-    ];
-    for (c_idx, &(yaw, acc, ws, bell, sc_v)) in r2_specs.iter().enumerate() {
-        let mut p = pose::rest();
-        p.root.yaw = yaw;
-        let ox = (c_idx as u32 * cw) as f64;
-        let oy = (2 * ch) as f64;
-        rig.draw(
-            &mut sheet,
-            &p,
-            DrawOpts {
-                x: ox + cw as f64 * 0.50,
-                y: oy + ch as f64 * 0.78,
-                scale: sc_v,
-                character: CharacterId::Doknyang,
+                scale: 1.82,
+                character: CharacterId::GaetteokChubby,
                 wings: ws,
                 shadow: true,
                 outline: true,
@@ -6938,6 +7152,64 @@ fn render_bell_necktie_audit_sheet(out_path: &str) -> Result<(), String> {
                 bell_style: bell,
             },
         );
+    }
+
+    // Row 2: Side-by-side comparison (`개떡이 (회색줄)` vs `개떡이 (뚱뚱)`) + accessories + real 1.00x desktop scale
+    let r2_specs: [(CharacterId, f64, Accessory, WingStyle, BellStyle, f64); 4] = [
+        (CharacterId::Gaetteok, 0.0, Accessory::None, WingStyle::None, BellStyle::None, 2.00),
+        (CharacterId::GaetteokChubby, 0.0, Accessory::SantaHat, WingStyle::None, BellStyle::Silver, 1.95),
+        (CharacterId::GaetteokChubby, -0.42, Accessory::LeafSprout, WingStyle::White, BellStyle::Gold, 1.88),
+        (CharacterId::GaetteokChubby, -0.32, Accessory::None, WingStyle::None, BellStyle::None, 1.00),
+    ];
+    for (c_idx, &(ch_id, yaw, acc, ws, bell, sc_v)) in r2_specs.iter().enumerate() {
+        let mut p = pose::rest();
+        p.root.yaw = yaw;
+        let ox = (c_idx as u32 * cw) as f64;
+        let oy = (2 * ch) as f64;
+        rig.draw(
+            &mut sheet,
+            &p,
+            DrawOpts {
+                x: ox + cw as f64 * 0.50,
+                y: oy + ch as f64 * 0.78,
+                scale: sc_v,
+                character: ch_id,
+                wings: ws,
+                shadow: true,
+                outline: true,
+                rim: true,
+                fx: false,
+                view: None,
+                accessory: acc,
+                hat_sway: [0.0; 3],
+                outline_style: OutlineStyle::White,
+                bell_style: bell,
+            },
+        );
+    }
+
+    // Showcase new `#DCCA93` 3D Star Candy (`별사탕`) in the bottom-right cell at 2 angles (close-up + real scale)
+    {
+        let ox = (3 * cw) as f64;
+        let oy = (2 * ch) as f64;
+        let se_v = rig::se();
+        let mut sc1 = YarnBall::new_with_kind(ToyKind::StarCandy);
+        sc1.r = 34.0;
+        sc1.x = ox + 78.0;
+        sc1.y = 0.0;
+        sc1.z = (oy + 92.0) / se_v;
+        sc1.set_sticker_color(Some(Rgba::from_hex(0xFFFFFF)));
+        sc1.set_rot_y(0.45);
+        sc1.draw(&mut sheet, 0.0, 0.0);
+
+        let mut sc2 = YarnBall::new_with_kind(ToyKind::StarCandy);
+        sc2.r = 21.0;
+        sc2.x = ox + 190.0;
+        sc2.y = 0.0;
+        sc2.z = (oy + 88.0) / se_v;
+        sc2.set_sticker_color(Some(Rgba::from_hex(0xFFFFFF)));
+        sc2.set_rot_y(1.35);
+        sc2.draw(&mut sheet, 0.0, 0.0);
     }
 
     for r in 0..rows {

@@ -95,7 +95,7 @@ impl SettingsTab {
 /// Snapshot of application settings mirrored inside the Settings Popup.
 #[derive(Clone, Copy, Debug)]
 pub struct SettingsSnapshot {
-    pub slots: [CharacterSlotConfig; 3],
+    pub slots: [CharacterSlotConfig; 4],
     pub active_toys: ToySet,
     pub volume_pct: u32, // 0, 25, 50, 75, 100
     pub transparent_while_typing: bool,
@@ -952,7 +952,7 @@ impl Default for SliderBarGeom {
 struct HitLayout {
     card_rect: RECT,
     items: Vec<(RECT, HitId)>,
-    char_size_sliders: [SliderBarGeom; 3],
+    char_size_sliders: [SliderBarGeom; 4],
     volume_slider: SliderBarGeom,
 }
 
@@ -967,7 +967,7 @@ impl Default for HitLayout {
         Self {
             card_rect: z,
             items: Vec::new(),
-            char_size_sliders: [SliderBarGeom::default(); 3],
+            char_size_sliders: [SliderBarGeom::default(); 4],
             volume_slider: SliderBarGeom::default(),
         }
     }
@@ -1055,7 +1055,7 @@ fn compute_static_key(
         HitId::CharEnable(i) => 30 + i as u64,
         HitId::CharAcc(r, a) => 40 + (r as u64) * 8 + a as u64,
         HitId::CharBell(r, b) => 200 + (r as u64) * 8 + b as u64,
-        HitId::CharWings(r, w) => 230 + (r as u64) * 4 + w as u64,
+        HitId::CharWings(r, w) => 240 + (r as u64) * 4 + w as u64,
         HitId::CharOutline(r, o) => 90 + (r as u64) * 8 + o as u64,
         HitId::CharSizeSlider(r) => 130 + r as u64,
         HitId::ToyCard(i) => 140 + i as u64,
@@ -1329,9 +1329,9 @@ fn render_settings_static_into_dib(
             let col_gap = 14.0;
             let rx0 = cx0 + left_w + col_gap;
             let right_w = cw - left_w - col_gap; // 374.0
-            let p_slot = preview_slot.min(2);
+            let p_slot = preview_slot.min(3);
 
-            // A) Left Column Card (`#F5EDE0`): Clean 3-row character selector with larger Korean names
+            // A) Left Column Card (`#F5EDE0`): Clean 4-row character selector with larger Korean names
             rounded_rect_path(cv, cx0, cy0, left_w, panel_h, 14.0);
             cv.set_fill_style(Rgba::from_hex(0xF5EDE0));
             cv.fill();
@@ -1340,9 +1340,9 @@ fn render_settings_static_into_dib(
 
             let row_x = cx0 + 10.0;
             let row_w = left_w - 20.0; // 196.0
-            let row_h = 82.0;
-            let row_gap = 14.0;
-            let row_y0 = cy0 + 54.0;
+            let row_h = 68.0;
+            let row_gap = 10.0;
+            let row_y0 = cy0 + 48.0;
 
             for (row_idx, &ch) in CharacterId::ALL.iter().enumerate() {
                 let ry = row_y0 + row_idx as f64 * (row_h + row_gap);
@@ -2330,7 +2330,7 @@ fn render_settings_anim_overlay(
 
     match tab {
         SettingsTab::Character => {
-            let p_slot = preview_slot.min(2);
+            let p_slot = preview_slot.min(3);
             let p_ch = CharacterId::ALL[p_slot];
             let p_cfg = snap.slots[p_slot];
 
@@ -3376,6 +3376,14 @@ pub fn verify_and_render_all_tabs(preview_out: Option<&str>) -> Result<(), Strin
                 outline_style: OutlineStyle::WindowTheme,
                 scale: 0.80,
             },
+            CharacterSlotConfig {
+                enabled: true,
+                accessory: Accessory::None,
+                bell_style: BellStyle::None,
+                wings: WingStyle::None,
+                outline_style: OutlineStyle::White,
+                scale: 1.00,
+            },
         ],
         active_toys,
         volume_pct: 50,
@@ -3405,7 +3413,7 @@ pub fn verify_and_render_all_tabs(preview_out: Option<&str>) -> Result<(), Strin
             tab,
             dpi_scale,
             HitId::None,
-            0,
+            3,
             SliderDrag::None,
             false,
         );
@@ -3426,7 +3434,7 @@ pub fn verify_and_render_all_tabs(preview_out: Option<&str>) -> Result<(), Strin
             dpi_scale,
             0.35,
             HitId::None,
-            0,
+            3,
             true,
         );
         if layout.items.len() < 5 {
