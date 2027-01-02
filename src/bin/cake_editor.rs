@@ -11,7 +11,7 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{FindWindowW, PostMessageW, SW_
 
 use cake_cursor::anim_store::{CustomAnimPack, CustomClip, pose_from_json, pose_to_json};
 use cake_cursor::canvas::{Canvas2d, Rgba};
-use cake_cursor::character::{Accessory, CharacterId, OutlineStyle, ToyKind};
+use cake_cursor::character::{Accessory, CharacterId, OutlineStyle, ToyKind, WingStyle};
 use cake_cursor::clips::{ALL_CLIPS, BuddyClips, ClipId, HERO, REACH_Z};
 use cake_cursor::controller::BuddyController;
 use cake_cursor::json_lite::{JsonVal, base64_encode, parse_json};
@@ -78,8 +78,16 @@ impl EditorState {
             .unwrap_or(CharacterId::Gaetteok);
         let wings = body
             .get("wings")
-            .and_then(|v| v.as_bool())
-            .unwrap_or(false);
+            .map(|v| {
+                if let Some(b) = v.as_bool() {
+                    if b { WingStyle::White } else { WingStyle::None }
+                } else if let Some(s) = v.as_str() {
+                    WingStyle::from_key(s)
+                } else {
+                    WingStyle::None
+                }
+            })
+            .unwrap_or(WingStyle::None);
         let accessory = body
             .get("accessory")
             .and_then(|v| v.as_str())
@@ -206,6 +214,7 @@ impl EditorState {
                 accessory,
                 hat_sway: [0.0; 3],
                 outline_style,
+                bell_style: ch.profile().collar_bell,
             },
         );
         if let Some((ref ball, in_front)) = prepared_toy {
@@ -275,6 +284,7 @@ impl EditorState {
                     Accessory::None => "액세서리 없음",
                     Accessory::SantaHat => "산타 모자",
                     Accessory::LeafSprout => "머리 위 새싹",
+                    Accessory::Teeth => "이빨 장식",
                     Accessory::Eyeball => "빨간 눈알",
                 };
                 JsonVal::obj(vec![
