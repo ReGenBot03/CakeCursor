@@ -262,16 +262,14 @@ struct AppConfig {
 
 impl Default for AppConfig {
     fn default() -> Self {
-        let mut active_toys = ToySet::empty();
-        active_toys.set(ToyKind::Yarn, true);
-        active_toys.set(ToyKind::SoccerBall, true);
+        let active_toys = ToySet::empty();
         let slots = CharacterId::ALL.map(CharacterSlotConfig::default_for);
         Self {
             slots,
-            transparent_while_typing: true,
+            transparent_while_typing: false,
             fade_on_cursor_hover: true,
-            sound_enabled: true,
-            sound_volume: 0.25,
+            sound_enabled: false,
+            sound_volume: 0.0,
             active_toys,
             pause_hotkey: PauseHotkey::default(),
         }
@@ -790,6 +788,7 @@ fn separate_in_bounds_smooth(
 ///   after a fast flick, and self-cleans automatically once 1.0s passes!
 struct FormationManager {
     leash_dir: [(f64, f64); CHAR_SLOTS],
+    smooth_target: [Option<(f64, f64)>; CHAR_SLOTS],
     in_triangle: bool,
     stop_blend: f64,
     stop_elapsed: f64,
@@ -809,6 +808,7 @@ impl FormationManager {
     fn new() -> Self {
         Self {
             leash_dir: [(0.707, -0.707), (0.707, -0.707), (0.707, -0.707)],
+            smooth_target: [None; CHAR_SLOTS],
             in_triangle: false,
             stop_blend: 0.0,
             stop_elapsed: 0.0,
@@ -825,6 +825,7 @@ impl FormationManager {
     }
 
     fn reset(&mut self) {
+        self.smooth_target = [None; CHAR_SLOTS];
         self.in_triangle = false;
         self.stop_blend = 0.0;
         self.stop_elapsed = 0.0;
@@ -1048,14 +1049,20 @@ impl FormationManager {
         let parent_pos = buddies[parent_slot].pos_screen();
         let cur_pos = buddies[slot].pos_screen();
 
-        // Update smooth kinematic leash vector (`parent -> follower`)
+        // Update smooth kinematic leash vector (`parent -> follower`):
+        // - Normal trailing (`d >= s_pair * 0.92`): crisp `0.035s` (zero straight-line flick lag!)
+        // - Close U-turn pass-by (`d < s_pair * 0.92`): smoothly softens up to `0.20s` so the leash
+        //   sweeps softly around instead of whipping 180° when Leader cuts back across Follower!
+        let s_pair = pair_spacing(cfg.slots[parent_slot].scale, sc);
         let vx = cur_pos.0 - parent_pos.0;
         let vy = cur_pos.1 - parent_pos.1;
         let d = vx.hypot(vy);
+        let close_k = 1.0 - ((d - s_pair * 0.40) / (s_pair * 0.52)).clamp(0.0, 1.0);
         if d > 8.0 {
             let ux = vx / d;
             let uy = vy / d;
-            let k = 1.0 - (-dt / 0.035).exp();
+            let tau_leash = 0.035 + 0.165 * close_k * close_k;
+            let k = 1.0 - (-dt / tau_leash).exp();
             let nx = self.leash_dir[rank].0 + (ux - self.leash_dir[rank].0) * k;
             let ny = self.leash_dir[rank].1 + (uy - self.leash_dir[rank].1) * k;
             let nl = nx.hypot(ny);
@@ -1064,7 +1071,6 @@ impl FormationManager {
             }
         }
 
-        let s_pair = pair_spacing(cfg.slots[parent_slot].scale, sc);
         let raw = (
             parent_pos.0 + self.leash_dir[rank].0 * s_pair,
             parent_pos.1 + self.leash_dir[rank].1 * s_pair,
@@ -1076,7 +1082,24 @@ impl FormationManager {
             let min_s = pair_spacing(cfg.slots[prev_slot].scale, sc);
             anchors.push((p_live.0, p_live.1, min_s));
         }
-        let c_pt = separate_in_bounds_smooth(raw, monitors, sc, &anchors);
+        let c_raw = separate_in_bounds_smooth(raw, monitors, sc, &anchors);
+        // Proximity-only U-turn target damper: zero lag when trailing normally (`close_k == 0`),
+        // smoothly damped (`tau` up to `0.085s`) ONLY when Leader cuts inside `s_pair` on a U-turn!
+        let c_pt = match self.smooth_target[rank] {
+            Some((sx, sy)) if close_k > 0.01 => {
+                let tau_t = 0.085 * close_k;
+                let kt = 1.0 - (-dt / tau_t).exp();
+                let nx = sx + (c_raw.0 - sx) * kt;
+                let ny = sy + (c_raw.1 - sy) * kt;
+                let clamped = clamp_anchor_to_monitors(monitors, nx, ny, sc);
+                self.smooth_target[rank] = Some(clamped);
+                clamped
+            }
+            _ => {
+                self.smooth_target[rank] = Some(c_raw);
+                c_raw
+            }
+        };
 
         let sb = self.stop_blend * self.stop_blend * (3.0 - 2.0 * self.stop_blend);
         let has_tri = self.triangle_targets.len() == active.len() && sb > 0.001;
@@ -5578,28 +5601,31 @@ fn run_smoke_test(preview_out: Option<&str>, info_preview_out: Option<&str>) -> 
 
         // 4r. Verify first-run Default Settings (`AppConfig::default()`) & v1 -> v2 migration:
         //     All 3 characters enabled:
-        //     - 독냥이: Eyeball + Wings, White, 120%
-        //     - 개떡이 (파란줄): SantaHat, WindowTheme, 100%
-        //     - 개떡이 (회색줄): LeafSprout, WindowTheme, 80%
-        //     Volume 25%, Toys Yarn Ball + Soccer Ball, Typing/Hover Fade ON, Pause Hotkey Ctrl+Alt+P!
+        //     - 독냥이: None + Silver Bell + White Wings, White, 140%
+        //     - 개떡이 (파란줄): SantaHat + Silver Bell, WindowTheme, 120%
+        //     - 개떡이 (회색줄): LeafSprout + Silver Bell, WindowTheme, 100%
+        //     Volume 0% (Off), Toys empty, Typing Fade OFF, Hover Fade ON, Pause Hotkey Ctrl+Alt+P!
         let dcfg = AppConfig::default();
         if dcfg.active_slots() != vec![0, 1, 2]
-            || dcfg.slots[0].accessory != Accessory::Eyeball
+            || dcfg.slots[0].accessory != Accessory::None
+            || dcfg.slots[0].bell_style != BellStyle::Silver
             || dcfg.slots[0].wings != WingStyle::White
             || dcfg.slots[0].outline_style != OutlineStyle::White
-            || (dcfg.slots[0].scale - 1.20).abs() > 1e-6
+            || (dcfg.slots[0].scale - 1.40).abs() > 1e-6
             || dcfg.slots[1].accessory != Accessory::SantaHat
+            || dcfg.slots[1].bell_style != BellStyle::Silver
             || dcfg.slots[1].wings != WingStyle::None
             || dcfg.slots[1].outline_style != OutlineStyle::WindowTheme
-            || (dcfg.slots[1].scale - 1.00).abs() > 1e-6
+            || (dcfg.slots[1].scale - 1.20).abs() > 1e-6
             || dcfg.slots[2].accessory != Accessory::LeafSprout
+            || dcfg.slots[2].bell_style != BellStyle::Silver
             || dcfg.slots[2].wings != WingStyle::None
             || dcfg.slots[2].outline_style != OutlineStyle::WindowTheme
-            || (dcfg.slots[2].scale - 0.80).abs() > 1e-6
-            || !dcfg.sound_enabled
-            || (dcfg.sound_volume - 0.25).abs() > 1e-6
-            || dcfg.active_toys.mask != (ToyKind::Yarn.bit() | ToyKind::SoccerBall.bit())
-            || !dcfg.transparent_while_typing
+            || (dcfg.slots[2].scale - 1.00).abs() > 1e-6
+            || dcfg.sound_enabled
+            || dcfg.sound_volume.abs() > 1e-6
+            || dcfg.active_toys.mask != 0
+            || dcfg.transparent_while_typing
             || !dcfg.fade_on_cursor_hover
             || dcfg.pause_hotkey != PauseHotkey::default()
         {
@@ -6278,6 +6304,64 @@ fn run_smoke_test(preview_out: Option<&str>, info_preview_out: Option<&str>) -> 
                 }
             }
         }
+        // Verify sharp 180° U-turn damping: followers must decelerate & curve smoothly instead of
+        // reversing velocity instantaneously on the first frame, then cleanly catch up in reverse!
+        {
+            let mut u_buddies: [BuddyController; CHAR_SLOTS] =
+                std::array::from_fn(|_| BuddyController::new(1920.0, 1080.0, 1.0));
+            let mut u_fm = FormationManager::new();
+            let u_active = [0usize, 1, 2];
+            u_buddies[0].snap_to_pos(400.0, 540.0, 440.0, 540.0);
+            u_buddies[1].snap_to_pos(296.0, 540.0, 440.0, 540.0);
+            u_buddies[2].snap_to_pos(192.0, 540.0, 440.0, 540.0);
+            let mut cx = 440.0;
+            let mut t_u = 100.0;
+            // Fast sweep RIGHT (+12 px/frame = 750 px/s)
+            for _ in 0..45 {
+                t_u += 16.0;
+                cx += 12.0;
+                for &s in &u_active {
+                    u_buddies[s].on_pointer(cx, 540.0, t_u);
+                }
+                let _ = u_fm.step_all(0.016, t_u, &u_active, &mcfg, &mut u_buddies, &[mon], (cx, 540.0));
+            }
+            let pre_x1 = u_buddies[1].pos_screen().0;
+            // Instant 180° U-turn LEFT (-12 px/frame)
+            let mut max_frame_reversal = 0.0_f64;
+            let mut prev_dx = 12.0_f64;
+            for step_i in 0..55 {
+                t_u += 16.0;
+                cx -= 12.0;
+                for &s in &u_active {
+                    u_buddies[s].on_pointer(cx, 540.0, t_u);
+                }
+                let _ = u_fm.step_all(0.016, t_u, &u_active, &mcfg, &mut u_buddies, &[mon], (cx, 540.0));
+                let cur_x1 = u_buddies[1].pos_screen().0;
+                let dx1 = if step_i == 0 { cur_x1 - pre_x1 } else { cur_x1 - prev_dx };
+                if step_i == 0 {
+                    // Must still carry soft forward momentum on the first U-turn tick (not instantly jump backwards!)
+                    if dx1 < -2.0 {
+                        return Err(format!("U-turn damping snapped backwards on tick 0 (dx1={dx1:.2})"));
+                    }
+                }
+                if step_i > 0 {
+                    let prev_step = prev_dx;
+                    let _ = prev_step;
+                }
+                max_frame_reversal = max_frame_reversal.min(dx1);
+                prev_dx = cur_x1;
+            }
+            let post_p0 = u_buddies[0].pos_screen();
+            let post_p1 = u_buddies[1].pos_screen();
+            let post_d01 = (post_p0.0 - post_p1.0).hypot(post_p0.1 - post_p1.1);
+            if post_d01 > 220.0 || post_p1.0 >= pre_x1 {
+                return Err(format!(
+                    "U-turn follower failed to smoothly reverse and re-trail (d01={post_d01:.1}, pre={pre_x1:.1}, post={:.1})",
+                    post_p1.0
+                ));
+            }
+        }
+
         // Verify BellStyle, WingStyle, and Doknyang Teeth/Sprout sanitization persistence
         {
             let test_ini = "\

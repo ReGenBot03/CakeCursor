@@ -2447,10 +2447,10 @@ fn render_settings_anim_overlay(
 
         SettingsTab::Info => {
             let mid_x = CONTENT_X0 + CONTENT_W * 0.5;
-            let sub_x = mid_x - 76.0;
-            let sub_y = CREDIT_CARD_Y + 20.0;
-            let sub_w = 152.0;
-            let sub_h = 74.0;
+            let sub_x = mid_x - 78.0;
+            let sub_y = CREDIT_FACE_Y - 36.0;
+            let sub_w = 156.0;
+            let sub_h = 66.0;
             let px0 = (sub_x * s).floor().max(0.0) as usize;
             let py0 = (sub_y * s).floor().max(0.0) as usize;
             let px1 = (((sub_x + sub_w) * s).ceil() as usize).min(full_w);

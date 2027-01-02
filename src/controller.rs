@@ -2292,6 +2292,8 @@ impl BuddyController {
                 .flatten()
             {
                 self.want = wyaw;
+            } else if !fd.walk_only && self.vx.hypot(self.vz) > 45.0 && gd > 6.0 {
+                self.want = self.vx.atan2(self.vz);
             } else if gd > 3.0 {
                 self.want = gx.atan2(gz);
             } else {
@@ -2333,19 +2335,55 @@ impl BuddyController {
             let oz = self.rz;
             let max_spd = fd.max_speed.max(24.0);
             if !fd.walk_only {
-                // CatCursor-identical responsive exponential tow capped strictly by `max_spd`:
-                // ZERO accel lag, ZERO slow_radius throttling, and ZERO heading-alignment slowdown
-                // during active chase so followers run/fly right at 98% (moving) -> 95% (0.5s stop)
-                // of the character directly ahead at ANY cursor speed!
-                let step_d = if gd <= 0.6 {
-                    gd
+                // Responsive straight-line exponential tow + silky turn-aware velocity damping:
+                // - Straight chase (`cos_turn ≈ +1`): `tau = 0.016s` (crisp, zero straight-line lag!)
+                // - Sharp 90°..180° U-turn (`cos_turn <= 0`): `tau` smoothly rises up to `0.175s`
+                //   so followers decelerate smoothly and carve a soft damped U-turn arc instead of
+                //   reversing 180° in a single frame.
+                let (des_vx, des_vz) = if gd <= 0.6 {
+                    (0.0, 0.0)
                 } else {
                     let nx = (gd * (-h / 0.014).exp()).min(10.0);
-                    (gd - nx).min(max_spd * h)
+                    let step_d = (gd - nx).min(max_spd * h);
+                    let des_spd = step_d / h;
+                    (gx / gd * des_spd, gz / gd * des_spd)
                 };
-                if gd > 1e-6 {
-                    self.rx += gx / gd * step_d;
-                    self.rz += gz / gd * step_d;
+
+                let cur_spd = self.vx.hypot(self.vz);
+                let des_spd = des_vx.hypot(des_vz);
+                let turn_amt = if cur_spd > 28.0 && des_spd > 20.0 {
+                    let cos_t = ((self.vx * des_vx + self.vz * des_vz) / (cur_spd * des_spd))
+                        .clamp(-1.0, 1.0);
+                    ((1.0 - cos_t) * 0.5).clamp(0.0, 1.0)
+                } else {
+                    0.0
+                };
+                // Zero damping lag on straight lines (`turn_amt <= 0.08`), silky plush velocity
+                // damping on 45°..180° sharp U-turns (`tau_v` smoothly up to `0.185s`), tightened
+                // gently right at arrival (`gd < 20`) so settling never orbits or overshoots.
+                let near_k = ss(4.0, 22.0, gd);
+                let turn_k = ss(0.08, 1.0, turn_amt).powf(1.2) * near_k;
+                let alpha = if turn_k <= 1e-4 {
+                    1.0
+                } else {
+                    let tau_v = mix(0.012, 0.185, turn_k);
+                    1.0 - (-h / tau_v).exp()
+                };
+
+                let mut nvx = self.vx + (des_vx - self.vx) * alpha;
+                let mut nvz = self.vz + (des_vz - self.vz) * alpha;
+                let nspd = nvx.hypot(nvz);
+                if nspd > max_spd {
+                    let k = max_spd / nspd;
+                    nvx *= k;
+                    nvz *= k;
+                }
+                if gd <= 0.6 && nspd < 18.0 {
+                    self.rx = ftx;
+                    self.rz = ftz;
+                } else {
+                    self.rx += nvx * h;
+                    self.rz += nvz * h;
                 }
             } else {
                 let (dvx, dvz) = if gd <= 1.2 {

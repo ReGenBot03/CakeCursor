@@ -750,27 +750,27 @@ impl CharacterSlotConfig {
         match ch {
             CharacterId::Doknyang => Self {
                 enabled: true,
-                accessory: Accessory::Eyeball,
-                bell_style: BellStyle::default_for(ch),
-                wings: WingStyle::default_for(ch),
+                accessory: Accessory::None,
+                bell_style: BellStyle::Silver,
+                wings: WingStyle::White,
                 outline_style: OutlineStyle::White,
-                scale: 1.20,
+                scale: 1.40,
             },
             CharacterId::GaetteokBlueBell => Self {
                 enabled: true,
                 accessory: Accessory::SantaHat,
-                bell_style: BellStyle::default_for(ch),
-                wings: WingStyle::default_for(ch),
+                bell_style: BellStyle::Silver,
+                wings: WingStyle::None,
                 outline_style: OutlineStyle::WindowTheme,
-                scale: 1.00,
+                scale: 1.20,
             },
             CharacterId::Gaetteok => Self {
                 enabled: true,
                 accessory: Accessory::LeafSprout,
-                bell_style: BellStyle::default_for(ch),
-                wings: WingStyle::default_for(ch),
+                bell_style: BellStyle::Silver,
+                wings: WingStyle::None,
                 outline_style: OutlineStyle::WindowTheme,
-                scale: 0.80,
+                scale: 1.00,
             },
         }
     }
